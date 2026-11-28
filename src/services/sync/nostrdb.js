@@ -1817,7 +1817,8 @@ export function createNostrDbSyncController ({
       code: record.code,
       payload: record.requestPayload,
       idempotencyKey: coalescingDigest(['nostrdb-ask', record.code, record.requestId]),
-      useBulkPacing: true
+      useBulkPacing: true,
+      seedable: false
     })
     if (!publicationHasAck(result)) throw new Error('SYNC_PUBLICATION_FAILED')
     await trackPublication({
@@ -1850,7 +1851,8 @@ export function createNostrDbSyncController ({
       code: NOSTRDB_SYNC_ADVERTISE_CODE,
       payload: record.requestPayload,
       idempotencyKey: coalescingDigest(['nostrdb-advertise', record.requestId]),
-      useBulkPacing: true
+      useBulkPacing: true,
+      seedable: false
     })
     if (!publicationSucceeded(result)) throw new Error('SYNC_PUBLICATION_FAILED')
     await trackPublication({
@@ -2221,7 +2223,8 @@ export function createNostrDbSyncController ({
       receiverPubkeys: receivers,
       code: NOSTRDB_SYNC_ADVERTISE_CODE,
       payload,
-      useBulkPacing: true
+      useBulkPacing: true,
+      seedable: false
     })
     const reports = Array.isArray(result?.delivery?.reports) ? result.delivery.reports : []
     if (reports.length) {
@@ -2473,7 +2476,8 @@ export function createNostrDbSyncController ({
           code,
           requestId
         ]),
-        useBulkPacing: true
+        useBulkPacing: true,
+        seedable: false
       })
       throwIfHandlerAborted(context)
       const relayAckCount = publicationAckCount(result)
@@ -3380,10 +3384,12 @@ export function createNostrDbSyncController ({
 
     const db = getDb(ownerPubkey)
     const effectiveLimit = Math.min(ask.limit, REQUEST_LIMIT)
+    const queryStartedAt = _performanceNow()
     const response = await db.query(syncQuery(ask.sinceScore, ask.untilScore, {
       '!ids': ask.excludeIds,
       limit: effectiveLimit + 1
     }))
+    const queryElapsedMs = Math.max(0, Math.round(_performanceNow() - queryStartedAt))
     throwIfHandlerAborted(context)
     const queried = Array.isArray(response?.results) ? response.results : []
     const hasMore = queried.length > effectiveLimit
@@ -3403,13 +3409,15 @@ export function createNostrDbSyncController ({
         priority: ask.priority
       },
       bytesPerChunk: SYNC_BYTES_PER_CHUNK,
-      sendEmptyReply: true
+      sendEmptyReply: true,
+      seedable: false
     }
     const trackedMessenger = {
       reply: async replyOptions => {
         throwIfHandlerAborted(context)
         const result = await context.messenger.reply({
           ...replyOptions,
+          seedable: false,
           ...(expiresAt == null ? {} : { expiresAt })
         })
         throwIfHandlerAborted(context)
@@ -3434,18 +3442,22 @@ export function createNostrDbSyncController ({
     const packer = createEventReplyPacker({ messenger: trackedMessenger, ...options })
 
     // Failures reach the parent drain, which nacks instead of acknowledging.
+    const publishStartedAt = _performanceNow()
     for (const event of results) {
       throwIfHandlerAborted(context)
       await packer.update(event)
     }
     throwIfHandlerAborted(context)
     await packer.finalize()
+    const publishElapsedMs = Math.max(0, Math.round(_performanceNow() - publishStartedAt))
     emitDebug(context.debug, 'reply', {
       ownerPubkey,
       receiverPubkey: message.event?.pubkey || '',
       requestId: ask.requestId,
       hasMore,
-      count: results.length
+      count: results.length,
+      queryElapsedMs,
+      publishElapsedMs
     })
     return true
   }
@@ -3484,6 +3496,7 @@ export function createNostrDbSyncController ({
     let hasMore = false
     let nextAfter = ask.after
     const db = getDb(ownerPubkey)
+    const queryStartedAt = _performanceNow()
     if (typeof db.exportEventsByAppPage === 'function') {
       const page = await db.exportEventsByAppPage(ask.appId, {
         after: ask.after,
@@ -3494,6 +3507,7 @@ export function createNostrDbSyncController ({
       hasMore = page?.hasMore === true
       nextAfter = normalizeOptionalEventId(page?.nextAfter) || results.at(-1)?.id || ask.after
     }
+    const queryElapsedMs = Math.max(0, Math.round(_performanceNow() - queryStartedAt))
 
     const options = {
       channelPubkey: message.channelPubkey,
@@ -3509,13 +3523,15 @@ export function createNostrDbSyncController ({
         hasMore
       },
       bytesPerChunk: SYNC_BYTES_PER_CHUNK,
-      sendEmptyReply: true
+      sendEmptyReply: true,
+      seedable: false
     }
     const trackedMessenger = {
       reply: async replyOptions => {
         throwIfHandlerAborted(context)
         const result = await context.messenger.reply({
           ...replyOptions,
+          seedable: false,
           ...(expiresAt == null ? {} : { expiresAt })
         })
         throwIfHandlerAborted(context)
@@ -3537,19 +3553,23 @@ export function createNostrDbSyncController ({
     const packer = createEventReplyPacker({ messenger: trackedMessenger, ...options })
 
     // Failures reach the parent drain, which nacks instead of acknowledging.
+    const publishStartedAt = _performanceNow()
     for (const event of results) {
       throwIfHandlerAborted(context)
       await packer.update(event)
     }
     throwIfHandlerAborted(context)
     await packer.finalize()
+    const publishElapsedMs = Math.max(0, Math.round(_performanceNow() - publishStartedAt))
     emitDebug(context.debug, 'app-reply', {
       ownerPubkey,
       appId: ask.appId,
       receiverPubkey: message.event?.pubkey || '',
       requestId: ask.requestId,
       hasMore,
-      count: results.length
+      count: results.length,
+      queryElapsedMs,
+      publishElapsedMs
     })
     return true
   }

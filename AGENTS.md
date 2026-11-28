@@ -725,3 +725,25 @@ unchanged bindings do not. An operation selected before rotation may finish with
 its pinned key but cannot reinsert it after invalidation. Root authorization for
 derived signers crosses asynchronous selection only as private call context,
 never app/launcher parameters. Do not cache raw DoubleDH intermediate secrets.
+
+## Sync priority lanes and non-seedable control traffic
+
+- `resolveInboundPriority` keeps `nostrDbSync_push_kpkr`, `contentKeys_*`, and
+  `trustedSigners_state_v1` at `normal` by default (honoring explicit payload
+  lowering on pushes), while defaulting `nostrDbSync_ask_kpkr`,
+  `nostrDbSync_appAsk_7c93`, `nostrDbSync_reply_kpkr`,
+  `nostrDbSync_appReply_7c93`, and `nostrDbSync_advertise_kpkr` to `lower` (or
+  `lowest` when requested).
+- When `messenger.supportsPriorityLanes === true`, `sync/index.js` drains two
+  concurrent lanes — `['normal']` and `['lower', 'lowest']` — with independent
+  stalled-handler budgets so slow background asks/replies cannot block
+  interactive pushes or key announcements. Legacy/mock messengers without
+  `supportsPriorityLanes` retain the single sequential drain.
+- `nostrDbSync_advertise_kpkr`, `nostrDbSync_ask_kpkr`, `nostrDbSync_appAsk_7c93`,
+  `nostrDbSync_reply_kpkr`, and `nostrDbSync_appReply_7c93` are sent with
+  `seedable: false` and defensively filtered by `resolveInboundSeedable` for
+  older peers, while `nostrDbSync_push_kpkr`, `contentKeys_*`, and
+  `trustedSigners_state_v1` stay seedable.
+- `handleAsk` and `handleAppAsk` retain `useBulkPacing: true` and emit sanitized
+  `queryElapsedMs` and `publishElapsedMs` in their `reply`/`app-reply` debug
+  events.

@@ -16,6 +16,10 @@ import * as revocationRotation from './revocation-rotation.js'
 import {
   createNostrDbSyncController,
   coalescingHint as nostrDbCoalescingHint,
+  NOSTRDB_SYNC_ADVERTISE_CODE,
+  NOSTRDB_SYNC_ASK_CODE,
+  NOSTRDB_SYNC_APP_ASK_CODE,
+  NOSTRDB_SYNC_APP_REPLY_CODE,
   NOSTRDB_SYNC_PUSH_CODE,
   NOSTRDB_SYNC_REPLY_CODE
 } from './nostrdb.js'
@@ -37,6 +41,17 @@ const APP_ID_MAX_LENGTH = 512
 const INBOX_HANDLER_DEADLINE_MS = 5 * 60 * 1000
 const INBOX_HANDLER_RETRY_MS = 30 * 1000
 const MAX_STALLED_INBOX_HANDLERS = 4
+const MAX_STALLED_FAST_INBOX_HANDLERS = 2
+const FAST_DRAIN_PRIORITIES = Object.freeze(['normal'])
+const BACKGROUND_DRAIN_PRIORITIES = Object.freeze(['lower', 'lowest'])
+const BACKGROUND_SYNC_CODES = new Set([
+  NOSTRDB_SYNC_ADVERTISE_CODE,
+  NOSTRDB_SYNC_ASK_CODE,
+  NOSTRDB_SYNC_REPLY_CODE,
+  NOSTRDB_SYNC_APP_ASK_CODE,
+  NOSTRDB_SYNC_APP_REPLY_CODE
+])
+const NON_SEEDABLE_SYNC_CODES = BACKGROUND_SYNC_CODES
 const encoder = new TextEncoder()
 const DEFAULT_COALESCING_HINTS = [
   contentKeys.coalescingHint,
@@ -140,11 +155,22 @@ function messageRequestId (message) {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : ''
 }
 
-function resolveInboundPriority (message) {
+export function resolveInboundPriority (message) {
   const code = message?.payload?.code
-  if (code !== NOSTRDB_SYNC_PUSH_CODE && code !== NOSTRDB_SYNC_REPLY_CODE) return null
-  const priority = message.payload.payload?.priority
-  return priority === 'lower' || priority === 'lowest' ? priority : null
+  if (code === NOSTRDB_SYNC_PUSH_CODE) {
+    const priority = message.payload.payload?.priority
+    return priority === 'lower' || priority === 'lowest' ? priority : null
+  }
+  if (BACKGROUND_SYNC_CODES.has(code)) {
+    const priority = message.payload.payload?.priority
+    return priority === 'lowest' ? 'lowest' : 'lower'
+  }
+  return null
+}
+
+export function resolveInboundSeedable (seed) {
+  const code = seed?.code || ''
+  return !NON_SEEDABLE_SYNC_CODES.has(code)
 }
 
 export function resolveInboundCoalescing (message, hints = DEFAULT_COALESCING_HINTS) {
@@ -211,11 +237,20 @@ export function createSyncController ({
   let messenger = null
   let trustedByPubkey = new Map()
   let refreshPromise = null
-  let drainQueued = false
-  let drainScheduled = false
-  let draining = false
-  let drainRetryTimer = null
-  let drainRetryAt = 0
+  const createDrainLane = (name, priorities, maxStalled) => ({
+    name,
+    priorities,
+    maxStalled,
+    queued: false,
+    scheduled: false,
+    draining: false,
+    retryTimer: null,
+    retryAt: 0,
+    stalled: new Set()
+  })
+  const fastDrainLane = createDrainLane('normal', FAST_DRAIN_PRIORITIES, MAX_STALLED_FAST_INBOX_HANDLERS)
+  const backgroundDrainLane = createDrainLane('background', BACKGROUND_DRAIN_PRIORITIES, MAX_STALLED_INBOX_HANDLERS)
+  const allDrainLanes = [fastDrainLane, backgroundDrainLane]
   let contentKeyAskRetryTimer = null
   let contentKeyAskRetryAt = 0
   let channelConfiguration = null
@@ -604,32 +639,48 @@ export function createSyncController ({
     refresh()
   }
 
-  function scheduleDrain () {
-    if (!initialized) return
-    if (drainRetryTimer) {
-      _clearTimeout(drainRetryTimer)
-      drainRetryTimer = null
-      drainRetryAt = 0
-    }
-    const id = lifecycleId
-    drainQueued = true
-    if (channelConfiguration || draining || drainScheduled) return
-    drainScheduled = true
-    Promise.resolve().then(() => drainMessages(id))
+  function activeDrainLanes () {
+    return messenger?.supportsPriorityLanes === true ? allDrainLanes : [fastDrainLane]
   }
 
-  function scheduleDrainRetry (delayMs = 1000) {
+  function clearLaneRetryTimer (lane) {
+    if (lane.retryTimer) {
+      _clearTimeout(lane.retryTimer)
+      lane.retryTimer = null
+      lane.retryAt = 0
+    }
+  }
+
+  function scheduleDrainLane (lane) {
+    if (!initialized) return
+    clearLaneRetryTimer(lane)
+    const id = lifecycleId
+    lane.queued = true
+    if (channelConfiguration || lane.draining || lane.scheduled) return
+    lane.scheduled = true
+    Promise.resolve().then(() => drainMessages(id, lane))
+  }
+
+  function scheduleDrain (lane) {
+    if (lane) {
+      scheduleDrainLane(lane)
+      return
+    }
+    for (const current of activeDrainLanes()) scheduleDrainLane(current)
+  }
+
+  function scheduleDrainRetry (delayMs = 1000, lane = fastDrainLane) {
     if (!initialized) return
     const retryAt = _now() + Math.max(0, delayMs)
-    if (drainRetryTimer && drainRetryAt <= retryAt) return
-    if (drainRetryTimer) _clearTimeout(drainRetryTimer)
-    drainRetryAt = retryAt
-    drainRetryTimer = _setTimeout(() => {
-      drainRetryTimer = null
-      drainRetryAt = 0
-      scheduleDrain()
+    if (lane.retryTimer && lane.retryAt <= retryAt) return
+    if (lane.retryTimer) _clearTimeout(lane.retryTimer)
+    lane.retryAt = retryAt
+    lane.retryTimer = _setTimeout(() => {
+      lane.retryTimer = null
+      lane.retryAt = 0
+      scheduleDrain(lane)
     }, Math.max(0, retryAt - _now()))
-    drainRetryTimer?.unref?.()
+    lane.retryTimer?.unref?.()
   }
 
   function clearContentKeyAskRetry () {
@@ -706,14 +757,16 @@ export function createSyncController ({
   }
 
   function releaseStalledInboxHandler (entry) {
+    entry.lane?.stalled.delete(entry)
     if (!stalledInboxHandlers.delete(entry)) return
     if (entry.key && stalledInboxHandlerKeys.get(entry.key) === entry) {
       stalledInboxHandlerKeys.delete(entry.key)
     }
-    if (initialized && _secrets.isUnlocked()) scheduleDrain()
+    if (initialized && _secrets.isUnlocked()) scheduleDrain(entry.lane)
   }
 
   function stallInboxHandler (entry) {
+    entry.lane?.stalled.add(entry)
     stalledInboxHandlers.add(entry)
     if (entry.key) stalledInboxHandlerKeys.set(entry.key, entry)
     entry.handler.then(
@@ -726,28 +779,33 @@ export function createSyncController ({
     for (const entry of stalledInboxHandlers) entry.controller.abort(reason)
     stalledInboxHandlers.clear()
     stalledInboxHandlerKeys.clear()
+    for (const lane of allDrainLanes) lane.stalled.clear()
   }
 
-  async function drainMessages (id = lifecycleId) {
-    drainScheduled = false
+  async function drainMessages (id = lifecycleId, lane = fastDrainLane) {
+    lane.scheduled = false
     if (!isCurrentLifecycle(id)) return
     if (channelConfiguration) return
-    if (draining) return
-    draining = true
+    if (lane.draining) return
+    lane.draining = true
     try {
-      await replayQuarantinedMessages(id)
-      while (drainQueued && isCurrentLifecycle(id)) {
-        drainQueued = false
+      if (lane === fastDrainLane) await replayQuarantinedMessages(id)
+      while (lane.queued && isCurrentLifecycle(id)) {
+        lane.queued = false
         let handled = 0
-        emitDebug('drain', { phase: 'start' })
+        const usePriorityLanes = messenger?.supportsPriorityLanes === true
+        const laneMaxStalled = usePriorityLanes ? lane.maxStalled : MAX_STALLED_INBOX_HANDLERS
+        emitDebug('drain', { phase: 'start', ...(usePriorityLanes ? { lane: lane.name } : {}) })
         let reachedEmptyQueue = false
         // eslint-disable-next-line no-unmodified-loop-condition
         while (isCurrentLifecycle(id) && messenger && !channelConfiguration && _secrets.isUnlocked()) {
-          if (stalledInboxHandlers.size >= MAX_STALLED_INBOX_HANDLERS) {
-            drainQueued = false
+          if (lane.stalled.size >= laneMaxStalled) {
+            lane.queued = false
             break
           }
-          const delivery = await messenger.nextMessage?.()
+          const delivery = usePriorityLanes
+            ? await messenger.nextMessage?.({ priorities: lane.priorities })
+            : await messenger.nextMessage?.()
           if (!delivery) {
             reachedEmptyQueue = true
             break
@@ -757,7 +815,7 @@ export function createSyncController ({
           const deliveryKey = inboxDeliveryKey(message)
           if (deliveryKey && stalledInboxHandlerKeys.has(deliveryKey)) {
             await nack({ retryAfterMs: INBOX_HANDLER_RETRY_MS })
-            scheduleDrainRetry(INBOX_HANDLER_RETRY_MS)
+            scheduleDrainRetry(INBOX_HANDLER_RETRY_MS, lane)
             continue
           }
           handled += 1
@@ -768,6 +826,7 @@ export function createSyncController ({
                 syncType: message?.type || '',
                 syncCode: message?.code || '',
                 operationCode: messageCode(message),
+                ...(usePriorityLanes ? { lane: lane.name } : {}),
                 requestId: messageRequestId(message) || undefined,
                 payloadBytes: messagePayloadBytes(message),
                 queuedAgeMs: Number.isSafeInteger(message?.receivedAt)
@@ -805,7 +864,7 @@ export function createSyncController ({
                 code: 'INBOX_HANDLER_TIMEOUT',
                 retryAfterMs: INBOX_HANDLER_RETRY_MS
               })
-              const entry = { key: deliveryKey, controller, handler, startedAt: _now() }
+              const entry = { key: deliveryKey, lane, controller, handler, startedAt: _now() }
               stallInboxHandler(entry)
               controller.abort(timeoutError)
               if (processDiagnostic) {
@@ -813,7 +872,8 @@ export function createSyncController ({
                   ...processDiagnostic,
                   handlerDurationMs: INBOX_HANDLER_DEADLINE_MS,
                   stalledHandlerCount: stalledInboxHandlers.size,
-                  maxStalledHandlers: MAX_STALLED_INBOX_HANDLERS,
+                  laneStalledHandlerCount: lane.stalled.size,
+                  maxStalledHandlers: laneMaxStalled,
                   retryAfterMs: INBOX_HANDLER_RETRY_MS
                 })
               }
@@ -822,7 +882,7 @@ export function createSyncController ({
               } catch (error) {
                 onError(error)
               }
-              scheduleDrainRetry(INBOX_HANDLER_RETRY_MS)
+              scheduleDrainRetry(INBOX_HANDLER_RETRY_MS, lane)
               continue
             }
             if (outcome.status === 'rejected') {
@@ -834,7 +894,7 @@ export function createSyncController ({
             let failure = err
             if (failure?.code === 'INBOX_ACK_FAILED') {
               onError(failure)
-              drainQueued = false
+              lane.queued = false
               break
             }
             if (isSyncPayloadError(err)) {
@@ -876,7 +936,7 @@ export function createSyncController ({
             }
             if (failure?.code === 'INBOX_ACK_FAILED') {
               onError(failure)
-              drainQueued = false
+              lane.queued = false
               break
             }
             const ownershipLost = delivery.ownershipSignal?.aborted === true
@@ -892,9 +952,9 @@ export function createSyncController ({
               const nacked = await nack({ retryAfterMs })
               if (!nacked) throw inboxAckError(delivery.lastFailure)
               onError(failure)
-              scheduleDrainRetry(retryAfterMs)
+              scheduleDrainRetry(retryAfterMs, lane)
               if (globalFailure) {
-                drainQueued = false
+                lane.queued = false
                 break
               }
               continue
@@ -902,18 +962,18 @@ export function createSyncController ({
             if (!ownershipLost) await nack()
             onError(failure)
             if (ownershipLost) {
-              drainQueued = false
+              lane.queued = false
               break
             }
             // Capacity and pause are admission/lifecycle conditions, not
             // permanent handler failures. Keep the durable backlog moving.
             if (isInboxAdmissionError(failure) || messenger?.readStatus?.().paused) {
-              drainQueued = true
-              scheduleDrainRetry()
+              lane.queued = true
+              scheduleDrainRetry(1000, lane)
             } else {
               // Do not spin on a persistent storage/permission failure. A later
               // unlock, refresh or queued delivery schedules another attempt.
-              drainQueued = false
+              lane.queued = false
             }
             break
           } finally {
@@ -925,16 +985,16 @@ export function createSyncController ({
             }
           }
         }
-        if (reachedEmptyQueue) drainQueued = false
-        emitDebug('drain', { phase: 'end', handled })
+        if (reachedEmptyQueue) lane.queued = false
+        emitDebug('drain', { phase: 'end', handled, ...(usePriorityLanes ? { lane: lane.name } : {}) })
         if (channelConfiguration) break
       }
     } catch (err) {
       onError(err)
     } finally {
-      draining = false
-      if (isCurrentLifecycle(id) && drainQueued) scheduleDrain()
-      else if (!isCurrentLifecycle(id) && initialized && drainQueued) scheduleDrain()
+      lane.draining = false
+      if (isCurrentLifecycle(id) && lane.queued) scheduleDrain(lane)
+      else if (!isCurrentLifecycle(id) && initialized && lane.queued) scheduleDrain(lane)
     }
   }
 
@@ -1246,12 +1306,10 @@ export function createSyncController ({
       messengerStateMonitor.resumePending = false
     }
     channelConfiguration = null
-    drainQueued = false
-    drainScheduled = false
-    if (drainRetryTimer) {
-      _clearTimeout(drainRetryTimer)
-      drainRetryTimer = null
-      drainRetryAt = 0
+    for (const lane of allDrainLanes) {
+      lane.queued = false
+      lane.scheduled = false
+      clearLaneRetryTimer(lane)
     }
     clearRelayListWatcher()
     channelPubkeyByOwnerPubkey.clear()
@@ -1331,11 +1389,12 @@ export function createSyncController ({
         const monitor = { messenger: null, paused: false, resumePending: false }
         messengerStateMonitor = monitor
         const nextMessenger = new MessengerClass({
-          onMessageQueued: scheduleDrain,
+          onMessageQueued: () => scheduleDrain(),
           onError,
           onStateChanged: status => observeMessengerState(monitor, status),
           resolveInboundCoalescing: message => resolveInboundCoalescing(message, _coalescingHints),
           resolveInboundPriority,
+          resolveInboundSeedable,
           admitInboundPeer: (message, context) => peerGuard.admit(message, context),
           useContentKeys: false,
           onDebug: debug
