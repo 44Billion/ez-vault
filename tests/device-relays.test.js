@@ -33,7 +33,7 @@ test('device relay health uses a bounded one-relay EOSE probe', async () => {
     }
   }), true)
   assert.deepEqual(calls, [{
-    filter: { limit: 0 },
+    filter: { ids: ['0'.repeat(64)], limit: 0 },
     relays: ['wss://relay.example'],
     options: { timeout: 5000, timeoutAfterFirstEose: null, rateLimitRetries: 0 }
   }])

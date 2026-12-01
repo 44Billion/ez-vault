@@ -757,6 +757,13 @@ never app/launcher parameters. Do not cache raw DoubleDH intermediate secrets.
   peer online after `lastAskPublishedAt` or partial reply chunks arrived without
   `isLast`. A newer `advertise` opening `gap-head` may also preempt a `descent`
   ask idle for ≥ 2 min (likewise scheduling NIP-09 deletion of the old ask).
+  Active `queryExchangePresence` checks evaluate presence only on the channel's
+  configured relays (`relaysForChannel`), ignoring unrelated legacy mirror
+  relays so an expired ask republishes promptly, while `deleting-*` records
+  continue querying and sending NIP-09 deletions to all recorded event relays.
+- `device-relays.js` probes relay reachability with `{ ids: ['0'.repeat(64)], limit: 0 }`
+  instead of `{ limit: 0 }` so relays that reject overly broad filters (such as
+  `44b-relay`) return `EOSE` rather than `CLOSED` without querying stored events.
 - `helpers/window-message.js` rejects timeouts with an `Error`
   (`code: 'WINDOW_MESSAGE_TIMEOUT'`) and grants a single 30 s wake-up grace
   window when wall-clock drift exceeds 5 s (mobile/OS tab suspension).

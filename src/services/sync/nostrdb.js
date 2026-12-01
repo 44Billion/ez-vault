@@ -1901,14 +1901,38 @@ export function createNostrDbSyncController ({
     return true
   }
 
-  async function queryExchangePresence (state, exchanges = allExchangeRecords(state)) {
+  function isDeletingWireKind (record, kind) {
+    return (record.status === 'deleting-ask' && kind === 'ask') ||
+      (record.status === 'deleting-reply' && kind === 'reply') ||
+      (record.status === 'deleting-advert' && kind === 'advert')
+  }
+
+  function exchangePresenceRelays (record, kind, event, context = runtime) {
+    const storedRelays = normalizeRelayList(event.relays)
+    if (!storedRelays.length) return []
+    if (isDeletingWireKind(record, kind)) return storedRelays
+    const activeChannelRelays = channelRelays(record.channelPubkey, context)
+    if (!activeChannelRelays.length) return storedRelays
+    const allowed = new Set(activeChannelRelays)
+    return storedRelays.filter(relay => allowed.has(relay))
+  }
+
+  async function queryExchangePresence (state, exchanges = allExchangeRecords(state), context = runtime) {
     const groups = new Map()
+    const presence = new Map()
     for (const entry of exchanges) {
       for (const kind of ['ask', 'reply', 'advert']) {
         for (const event of entry.record.events[kind] || []) {
           const id = normalizePubkey(event.id)
-          const relays = normalizeRelayList(event.relays)
-          if (!id || !relays.length) continue
+          const storedRelays = normalizeRelayList(event.relays)
+          if (!id || !storedRelays.length) continue
+          const relays = exchangePresenceRelays(entry.record, kind, event, context)
+          if (!relays.length) {
+            if (!presence.has(id)) {
+              presence.set(id, { present: false, absent: true, unknown: false, relays: [] })
+            }
+            continue
+          }
           const key = relays.slice().sort().join('\n')
           const group = groups.get(key) || { relays, ids: new Set() }
           group.ids.add(id)
@@ -1916,7 +1940,6 @@ export function createNostrDbSyncController ({
         }
       }
     }
-    const presence = new Map()
     for (const group of groups.values()) {
       const ids = [...group.ids]
       for (let offset = 0; offset < ids.length; offset += EXCHANGE_PRESENCE_BATCH_SIZE) {
@@ -2072,7 +2095,7 @@ export function createNostrDbSyncController ({
       }
       const exchanges = allExchangeRecords(state)
         .filter(entry => exchangeEntryNeedsPresenceCheck(state, entry))
-      const presence = await queryExchangePresence(state, exchanges)
+      const presence = await queryExchangePresence(state, exchanges, context)
       if (generation !== exchangeGeneration) return null
       for (const entry of exchanges) {
         const record = entry.record

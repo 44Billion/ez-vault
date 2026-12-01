@@ -389,3 +389,145 @@ test('background lane yields cooperatively while normal lane is active without s
 test('NOSTRDB_SYNC_ASK_CODE constant remains exported for stale ask tracking', () => {
   assert.equal(NOSTRDB_SYNC_ASK_CODE, 'nostrDbSync_ask_kpkr')
 })
+
+test('active exchange presence ignores non-channel mirror relays while deletion still cleans them up', async () => {
+  const nowRef = { value: 1_800_000_000_000 }
+  const storage = createMemoryStorage()
+  const askLog = []
+  const queriedRelays = []
+  const deletionSends = []
+  let publishSeq = 0
+  const presentByRelay = new Map([
+    ['wss://relay.44billion.net', new Set()],
+    ['wss://nos.lol', new Set()],
+    ['wss://relay.primal.net', new Set()],
+    ['wss://relay.dreamith.to', new Set()]
+  ])
+
+  const messenger = {
+    readStatus: () => ({ paused: false }),
+    ask: async ({ code, payload, receiverPubkey }) => {
+      publishSeq++
+      const wireId = publishSeq.toString(16).padStart(64, '0')
+      askLog.push({ code, payload, receiverPubkey, wireId })
+      // First ask mimics legacy bug: mirrored onto non-channel device relays.
+      const succeededRelays = publishSeq === 1
+        ? ['wss://relay.44billion.net', 'wss://nos.lol', 'wss://relay.primal.net', 'wss://relay.dreamith.to']
+        : ['wss://relay.44billion.net', 'wss://nos.lol']
+      return {
+        delivery: {
+          deletionSeckey: '1'.repeat(64),
+          reports: [{ success: true, outerEventId: wireId, succeededRelays }]
+        }
+      }
+    },
+    yell: async () => ({ delivery: { reports: [{ success: true }] } })
+  }
+
+  const relayPool = {
+    getEvents: async (filter, relays) => {
+      queriedRelays.push([...relays])
+      const result = []
+      for (const id of filter.ids || []) {
+        for (const relay of relays) {
+          if (presentByRelay.get(relay)?.has(id)) result.push({ relay, event: { id } })
+        }
+      }
+      return { result, relays: relays.map(relay => ({ relay, status: 'eose' })) }
+    },
+    sendEvent: async (event, relays) => {
+      const eTags = (event.tags || []).filter(t => t[0] === 'e').map(t => t[1])
+      deletionSends.push({ relays: [...relays], ids: eTags })
+      return { reports: [{ success: true }] }
+    }
+  }
+
+  const controller = createNostrDbSyncController({
+    storage,
+    getDb: () => ({
+      query: async () => ({ results: [], meta: {} }),
+      add: async event => ({ ok: true, storedEvent: event }),
+      subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) })
+    }),
+    _relayPool: relayPool,
+    _nowMs: () => nowRef.value,
+    _isOnline: async () => true,
+    _onOnline: () => () => {},
+    _setTimeout: () => ({ unref () {} }),
+    _clearTimeout: () => {},
+    getLaneMode: () => 'recent',
+    onError: err => { throw err }
+  })
+
+  const context = {
+    messenger,
+    backgroundMessenger: messenger,
+    ownerPubkeys: new Set([OWNER]),
+    readyOwnerPubkeys: new Set([OWNER]),
+    trustedByPubkey: new Map([[PEER, { pubkey: PEER }]]),
+    ownerPubkeyForChannel: ch => (ch === CHANNEL ? OWNER : ''),
+    channelPubkeyForOwner: owner => (owner === OWNER ? CHANNEL : ''),
+    relaysForChannel: () => ['wss://relay.44billion.net', 'wss://nos.lol'],
+    debug: null
+  }
+  controller.ensureSubscriptions(context)
+
+  // Peer advert triggers first ask.
+  await controller.handleMessage({
+    channelPubkey: CHANNEL,
+    event: { id: 'a'.repeat(64), pubkey: PEER, created_at: Math.floor(nowRef.value / 1000) },
+    outer: { created_at: Math.floor(nowRef.value / 1000) },
+    payload: {
+      code: NOSTRDB_SYNC_ADVERTISE_CODE,
+      payload: { generatedAt: nowRef.value, minScore: 1_799_000_000_000, maxScore: nowRef.value - 10_000 }
+    }
+  }, context)
+  assert.equal(askLog.length, 1)
+  const firstWireId = askLog[0].wireId
+  const requestId = askLog[0].payload.requestId
+
+  // Ask is gone from channel relays, but STILL survives on unrelated mirror relays.
+  presentByRelay.get('wss://relay.primal.net').add(firstWireId)
+  presentByRelay.get('wss://relay.dreamith.to').add(firstWireId)
+
+  nowRef.value += 20 * 60 * 1000
+  await controller.runExchangeMaintenance(context)
+
+  // Active presence check must ONLY query channel relays and republish immediately.
+  assert.deepEqual(queriedRelays, [['wss://relay.44billion.net', 'wss://nos.lol']])
+  assert.equal(askLog.length, 2, 'must republish when ask is absent from channel relays despite mirror presence')
+  assert.equal(askLog[1].payload.requestId, requestId)
+
+  // Now complete the exchange with a final empty reply so status becomes deleting-ask.
+  await controller.handleMessage({
+    channelPubkey: CHANNEL,
+    event: { id: 'b'.repeat(64), pubkey: PEER, created_at: Math.floor(nowRef.value / 1000) },
+    outer: { created_at: Math.floor(nowRef.value / 1000) },
+    payload: {
+      code: NOSTRDB_SYNC_REPLY_CODE,
+      payload: { requestId, index: 0, isLast: true, jsonl: '' }
+    }
+  }, context)
+
+  queriedRelays.length = 0
+  await controller.runExchangeMaintenance(context)
+
+  // Deletion check must still inspect mirror relays and send NIP-09 to clean up firstWireId there.
+  assert.ok(
+    queriedRelays.some(relays => relays.includes('wss://relay.primal.net') && relays.includes('wss://relay.dreamith.to')),
+    'deleting-ask must query mirror relays recorded on the event'
+  )
+  assert.equal(deletionSends.length, 1)
+  assert.deepEqual(deletionSends[0].ids, [firstWireId])
+  assert.deepEqual(
+    deletionSends[0].relays.slice().sort(),
+    ['wss://relay.dreamith.to', 'wss://relay.primal.net']
+  )
+
+  // Once mirror relays drop the deleted event, the next check prunes the record.
+  presentByRelay.get('wss://relay.primal.net').delete(firstWireId)
+  presentByRelay.get('wss://relay.dreamith.to').delete(firstWireId)
+  nowRef.value += 20 * 60 * 1000
+  await controller.runExchangeMaintenance(context)
+  assert.equal(controller._getState().exchanges?.[OWNER]?.[PEER]?.[`ask:${requestId}`], undefined)
+})

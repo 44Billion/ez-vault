@@ -10,6 +10,7 @@ export const DEVICE_RELAY_LIST_REFRESH_INTERVAL_MS = 4 * 60 * 60 * 1000
 const LAST_REFRESH_KEY = 'ez-vault:device-relays:last-refresh'
 const RELAY_CONNECT_TIMEOUT_MS = 5000
 const RELAY_COUNT = 2
+const RELAY_PROBE_ID = '0'.repeat(64)
 
 let stopDeviceRelayListRefresh = null
 
@@ -56,7 +57,7 @@ export function relaysFromEventOrFallback (event) {
 
 export async function canConnectRelay (relay, { _relayPool = relayPool } = {}) {
   try {
-    const result = await _relayPool.getEvents({ limit: 0 }, [relay], {
+    const result = await _relayPool.getEvents({ ids: [RELAY_PROBE_ID], limit: 0 }, [relay], {
       timeout: RELAY_CONNECT_TIMEOUT_MS,
       timeoutAfterFirstEose: null,
       rateLimitRetries: 0
