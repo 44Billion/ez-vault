@@ -42,6 +42,8 @@ const INBOX_HANDLER_DEADLINE_MS = 5 * 60 * 1000
 const INBOX_HANDLER_RETRY_MS = 30 * 1000
 const MAX_STALLED_INBOX_HANDLERS = 4
 const MAX_STALLED_FAST_INBOX_HANDLERS = 2
+const BACKGROUND_YIELD_MAX_NORMAL_ITEMS = 2
+const BACKGROUND_YIELD_MAX_WAIT_MS = 2500
 const FAST_DRAIN_PRIORITIES = Object.freeze(['normal'])
 const BACKGROUND_DRAIN_PRIORITIES = Object.freeze(['lower', 'lowest'])
 const BACKGROUND_SYNC_CODES = new Set([
@@ -229,6 +231,8 @@ export function createSyncController ({
   _clearInterval = globalThis.clearInterval.bind(globalThis),
   _now = Date.now,
   _performanceNow = () => performance.now(),
+  backgroundYieldMaxNormalItems = BACKGROUND_YIELD_MAX_NORMAL_ITEMS,
+  backgroundYieldMaxWaitMs = BACKGROUND_YIELD_MAX_WAIT_MS,
   _debug,
   onError = defaultOnError
 } = {}) {
@@ -251,6 +255,45 @@ export function createSyncController ({
   const fastDrainLane = createDrainLane('normal', FAST_DRAIN_PRIORITIES, MAX_STALLED_FAST_INBOX_HANDLERS)
   const backgroundDrainLane = createDrainLane('background', BACKGROUND_DRAIN_PRIORITIES, MAX_STALLED_INBOX_HANDLERS)
   const allDrainLanes = [fastDrainLane, backgroundDrainLane]
+  let normalCompletedCount = 0
+  let fastLaneHasWork = false
+  const normalLaneWaiters = new Set()
+
+  function isFastLaneBusy () {
+    return Boolean(messenger?.supportsPriorityLanes === true && fastLaneHasWork)
+  }
+
+  function notifyNormalLaneProgress () {
+    for (const waiter of [...normalLaneWaiters]) waiter()
+  }
+
+  async function yieldForNormalLane (signal) {
+    if (!isFastLaneBusy() || signal?.aborted) return
+    const startCompleted = normalCompletedCount
+    await new Promise(resolve => {
+      let done = false
+      let timer = null
+      const finish = () => {
+        if (done) return
+        done = true
+        normalLaneWaiters.delete(onProgress)
+        signal?.removeEventListener?.('abort', finish)
+        if (timer) _clearTimeout(timer)
+        resolve()
+      }
+      const onProgress = () => {
+        if (!isFastLaneBusy() ||
+            normalCompletedCount - startCompleted >= backgroundYieldMaxNormalItems) {
+          finish()
+        }
+      }
+      normalLaneWaiters.add(onProgress)
+      signal?.addEventListener?.('abort', finish, { once: true })
+      timer = _setTimeout(finish, backgroundYieldMaxWaitMs)
+      timer?.unref?.()
+      onProgress()
+    })
+  }
   let contentKeyAskRetryTimer = null
   let contentKeyAskRetryAt = 0
   let channelConfiguration = null
@@ -304,7 +347,8 @@ export function createSyncController ({
     messenger: handlerMessenger,
     signal,
     progress,
-    checkpoint
+    checkpoint,
+    yieldForNormalLane: yieldFn
   } = {}) {
     return {
       messenger: handlerMessenger || messenger,
@@ -314,6 +358,7 @@ export function createSyncController ({
       signal,
       progress,
       checkpoint,
+      yieldForNormalLane: yieldFn || null,
       ownerPubkeyForChannel,
       channelPubkeyForOwner,
       channelSignerFor: channelPubkey => channelSignerByChannelPubkey.get(channelPubkey) || null,
@@ -803,13 +848,22 @@ export function createSyncController ({
             lane.queued = false
             break
           }
+          if (usePriorityLanes && lane === backgroundDrainLane) {
+            await yieldForNormalLane()
+            if (!isCurrentLifecycle(id) || !messenger || channelConfiguration || !_secrets.isUnlocked()) break
+          }
           const delivery = usePriorityLanes
             ? await messenger.nextMessage?.({ priorities: lane.priorities })
             : await messenger.nextMessage?.()
           if (!delivery) {
             reachedEmptyQueue = true
+            if (lane === fastDrainLane && fastLaneHasWork) {
+              fastLaneHasWork = false
+              notifyNormalLaneProgress()
+            }
             break
           }
+          if (lane === fastDrainLane) fastLaneHasWork = true
           const { message, ack, nack } = delivery
           if (!isCurrentLifecycle(id) || channelConfiguration || !_secrets.isUnlocked()) { await nack(); break }
           const deliveryKey = inboxDeliveryKey(message)
@@ -845,7 +899,10 @@ export function createSyncController ({
                 messenger: delivery.capacityEgress || messenger,
                 signal,
                 progress: delivery.progress,
-                checkpoint: delivery.checkpoint
+                checkpoint: delivery.checkpoint,
+                yieldForNormalLane: usePriorityLanes && lane === backgroundDrainLane
+                  ? () => yieldForNormalLane(signal)
+                  : null
               }))
               .then(
                 value => ({ status: 'resolved', value }),
@@ -977,6 +1034,10 @@ export function createSyncController ({
             }
             break
           } finally {
+            if (lane === fastDrainLane) {
+              normalCompletedCount += 1
+              notifyNormalLaneProgress()
+            }
             if (processDiagnostic) {
               emitDebug('message-processed', {
                 ...processDiagnostic,
@@ -993,6 +1054,10 @@ export function createSyncController ({
       onError(err)
     } finally {
       lane.draining = false
+      if (lane === fastDrainLane) {
+        fastLaneHasWork = false
+        notifyNormalLaneProgress()
+      }
       if (isCurrentLifecycle(id) && lane.queued) scheduleDrain(lane)
       else if (!isCurrentLifecycle(id) && initialized && lane.queued) scheduleDrain(lane)
     }
@@ -1311,6 +1376,8 @@ export function createSyncController ({
       lane.scheduled = false
       clearLaneRetryTimer(lane)
     }
+    fastLaneHasWork = false
+    notifyNormalLaneProgress()
     clearRelayListWatcher()
     channelPubkeyByOwnerPubkey.clear()
     ownerPubkeyByChannelPubkey.clear()

@@ -1,8 +1,21 @@
 import { reviveError } from './error.js'
 
+const WAKE_DRIFT_THRESHOLD_MS = 5000
+const WAKE_GRACE_MS = 30_000
+
 const resrejByReqId = {}
 function getReqId () { return Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2) }
-function initReqPromise (reqId, code, timeoutMs = 5000) {
+function timeoutError (code, reqId) {
+  return Object.assign(new Error(`Timeout for ${code} reqId: ${reqId}`), {
+    code: 'WINDOW_MESSAGE_TIMEOUT',
+    requestCode: code,
+    reqId
+  })
+}
+function initReqPromise (reqId, code, timeoutMs = 5000, {
+  wakeDriftThresholdMs = WAKE_DRIFT_THRESHOLD_MS,
+  wakeGraceMs = WAKE_GRACE_MS
+} = {}) {
   if (!reqId || !code) throw new Error('Missing request id or code')
   const { promise, resolve, reject } = Promise.withResolvers()
   resrejByReqId[reqId] = {
@@ -10,12 +23,26 @@ function initReqPromise (reqId, code, timeoutMs = 5000) {
     reject
   }
   let timeout
+  let wakeGraceUsed = false
+  const rejectTimeout = () => {
+    resrejByReqId[reqId]?.reject?.(timeoutError(code, reqId))
+  }
+  const schedule = (delayMs, allowWakeGrace) => {
+    const expectedAt = Date.now() + delayMs
+    timeout = setTimeout(() => {
+      if (!resrejByReqId[reqId]) return
+      const drift = Date.now() - expectedAt
+      if (allowWakeGrace && !wakeGraceUsed && wakeGraceMs > 0 && drift > wakeDriftThresholdMs) {
+        wakeGraceUsed = true
+        schedule(wakeGraceMs, false)
+        return
+      }
+      rejectTimeout()
+    }, delayMs)
+  }
   if (timeoutMs != null) { // null or undefined = no timeout
-    if (timeoutMs > 0) {
-      timeout = setTimeout(() => {
-        resrejByReqId[reqId]?.reject?.(`Timeout for ${code} reqId: ${reqId}`)
-      }, timeoutMs)
-    } else resrejByReqId[reqId]?.reject?.(`Timeout for ${code} reqId: ${reqId}`)
+    if (timeoutMs > 0) schedule(timeoutMs, true)
+    else rejectTimeout()
   }
   return promise.finally(() => {
     clearTimeout(timeout)
@@ -56,7 +83,10 @@ export async function ask (to, message, options, transfer) {
 
   initReplyListener(to)
   const reqId = getReqId()
-  const promise = initReqPromise(reqId, message.code, options.timeout)
+  const promise = initReqPromise(reqId, message.code, options.timeout, {
+    wakeDriftThresholdMs: options.wakeDriftThresholdMs,
+    wakeGraceMs: options.wakeGraceMs
+  })
   to.postMessage({
     ...message,
     reqId

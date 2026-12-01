@@ -91,6 +91,8 @@ const ONLINE_RETRY_MIN_MS = 5 * 60 * 1000
 const ONLINE_RETRY_MAX_MS = 6 * 60 * 60 * 1000
 const EXCHANGE_CHECK_INTERVAL_MS = 20 * 60 * 1000
 const EXCHANGE_MIN_RESEND_MS = 5 * 60 * 1000
+const ASK_STALE_RETRY_MS = 20 * 60 * 1000
+const DESCENT_PREEMPT_IDLE_MS = 2 * 60 * 1000
 const ASK_PUBLICATION_RETRY_MIN_MS = 1000
 const ASK_PUBLICATION_RETRY_MAX_MS = 60 * 1000
 const FRESH_ADVERT_MS = 5 * 60 * 1000
@@ -1149,6 +1151,7 @@ export function createNostrDbSyncController ({
     const exchange = exchangeRecord(state, ownerPubkey, peerPubkey, 'ask', pending.requestId)
     if (exchange) {
       exchange.status = 'deleting-ask'
+      exchange.nextCheckAt = now
       exchange.updatedAt = now
     }
     if (lane === 'history') entry.pending = null
@@ -1971,6 +1974,74 @@ export function createNostrDbSyncController ({
     await setState(state)
   }
 
+  function shouldPreemptIdleDescentForGapHead (peerEntry, pending, record, now) {
+    if (!peerEntry?.recent || !pending || pending.phase !== 'descent') return false
+    if (pendingPublicationState(pending) !== 'published') return false
+    if (recentPhase(peerEntry.recent) !== 'gap-head') return false
+    const lastActivityAt = Math.max(
+      pending.lastReplyAt || 0,
+      record?.lastAskPublishedAt || 0,
+      pending.publishedAt || 0,
+      pending.sentAt || 0
+    )
+    return lastActivityAt > 0 && now - lastActivityAt >= DESCENT_PREEMPT_IDLE_MS
+  }
+
+  function isPublishedAskStale (peerEntry, pending, record, now, lane = '') {
+    if (!peerEntry || !pending || pendingPublicationState(pending) !== 'published') return false
+    if (lane === 'recent' && shouldPreemptIdleDescentForGapHead(peerEntry, pending, record, now)) {
+      return true
+    }
+    const lastSentAt = Math.max(
+      record?.lastAskPublishedAt || 0,
+      pending.publishedAt || 0,
+      pending.sentAt || 0
+    )
+    const lastProgressAt = Math.max(lastSentAt, pending.lastReplyAt || 0)
+    if (!lastProgressAt || now - lastProgressAt < ASK_STALE_RETRY_MS) return false
+    const hasPartialReply = Array.isArray(pending.replyIndexes) && pending.replyIndexes.length > 0
+    const peerProvenOnlineAfterAsk = Number.isSafeInteger(peerEntry.advertReceivedAt) &&
+      peerEntry.advertReceivedAt > lastSentAt
+    return hasPartialReply || peerProvenOnlineAfterAsk
+  }
+
+  async function reissueStaleAsk (entry, lane, context) {
+    const state = getState()
+    const peerEntry = state.owners?.[entry.ownerPubkey]?.[entry.peerPubkey]
+    if (!peerEntry) return false
+    const pending = lane === 'history' ? peerEntry.pending : peerEntry.recent?.pending
+    const record = exchangeRecord(
+      state,
+      entry.ownerPubkey,
+      entry.peerPubkey,
+      'ask',
+      entry.record.requestId
+    )
+    const now = _nowMs()
+    if (!pending || pending.requestId !== entry.record.requestId ||
+        !isPublishedAskStale(peerEntry, pending, record, now, lane)) {
+      return false
+    }
+    const mode = laneModeFor(entry.ownerPubkey, entry.peerPubkey, context)
+    if (!laneEnabled(mode, lane)) return false
+    removeLanePending(state, entry.ownerPubkey, entry.peerPubkey, peerEntry, lane, now)
+    peerEntry.updatedAt = now
+    await setState(state)
+    emitDebug(context.debug, 'ask-stale-reissued', {
+      ownerPubkey: entry.ownerPubkey,
+      receiverPubkey: entry.peerPubkey,
+      requestId: entry.record.requestId,
+      lane
+    })
+    scheduleExchangeMaintenance(context, { immediate: true })
+    if (lane === 'recent') {
+      await maybeAskRecent(entry.ownerPubkey, entry.peerPubkey, context, { reason: 'stale-ask' })
+    } else {
+      await maybeAsk(entry.ownerPubkey, entry.peerPubkey, context, { onlineHint: true, reason: 'stale-ask' })
+    }
+    return true
+  }
+
   async function runExchangeMaintenance (context = runtime, generation = exchangeGeneration) {
     if (generation !== exchangeGeneration) return null
     if (exchangeChecking) {
@@ -2049,6 +2120,10 @@ export function createNostrDbSyncController ({
           } else if (record.status === 'paused' ||
               ((asks.allAbsent || !record.events.ask.length) && now - askLastSent >= EXCHANGE_MIN_RESEND_MS)) {
             actions.push({ type: 'ask', entry, context })
+          } else if (pendingState &&
+              pendingState.lane !== 'app-backfill' &&
+              isPublishedAskStale(pendingState.entry, pendingState.pending, record, now, pendingState.lane)) {
+            actions.push({ type: 'reissue-stale-ask', entry, lane: pendingState.lane, context })
           }
           continue
         }
@@ -2090,6 +2165,8 @@ export function createNostrDbSyncController ({
             await deleteWireEvents(action.entry, action.kind, action.context, action.presence)
           } else if (action.type === 'ask') {
             await republishTrackedAsk(action.entry, action.context)
+          } else if (action.type === 'reissue-stale-ask') {
+            await reissueStaleAsk(action.entry, action.lane, action.context)
           } else if (action.type === 'advert') {
             await republishTrackedAdvert(action.entry, action.context)
           } else if (action.type === 'reply') {
@@ -3315,6 +3392,7 @@ export function createNostrDbSyncController ({
     if (compareAdvert(nextAdvert, entry.advert) <= 0) return true
     entry.advert = nextAdvert
     const now = _nowMs()
+    entry.advertReceivedAt = now
     const anticipation = anticipatePendingAsksForAdvert(
       state,
       ownerPubkey,
@@ -3610,6 +3688,10 @@ export function createNostrDbSyncController ({
     }
     for (let index = processedEvents; index < events.length; index++) {
       if (canCheckpoint) throwIfHandlerAborted(context)
+      if (typeof context?.yieldForNormalLane === 'function') {
+        await context.yieldForNormalLane()
+        if (canCheckpoint) throwIfHandlerAborted(context)
+      }
       const event = events[index]
       markRecentSyncEvent(event)
       try {
@@ -3709,11 +3791,12 @@ export function createNostrDbSyncController ({
     }
 
     const { events, rejected } = parseJsonlEventsDetailed(payload.jsonl)
-    await ingestEvents(ownerPubkey, events)
+    await ingestEvents(ownerPubkey, events, { context })
     throwIfHandlerAborted(context)
 
     if (pending) {
       const lane = historyPending ? 'history' : 'recent'
+      pending.lastReplyAt = _nowMs()
       pending.replyCount = (pending.replyCount || 0) + events.length
       pending.replyIds = mergeIdLists(
         DENSE_INVENTORY_QUERY_LIMIT,

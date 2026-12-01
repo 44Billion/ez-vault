@@ -747,3 +747,16 @@ never app/launcher parameters. Do not cache raw DoubleDH intermediate secrets.
 - `handleAsk` and `handleAppAsk` retain `useBulkPacing: true` and emit sanitized
   `queryElapsedMs` and `publishElapsedMs` in their `reply`/`app-reply` debug
   events.
+- While the `normal` drain lane is active, the `background` lane cooperatively
+  yields between messages and between `db.add` calls inside `ingestEvents`,
+  bounded by whichever finishes first: `normal` becoming idle, 2 `normal` items
+  completing, or 2.5 s (zero wait when `normal` is idle).
+- `nostrdb.js` does not reissue `published` asks still present on relays while a
+  peer appears offline; it reissues (marking the old ask `deleting-ask` for
+  NIP-09 deletion) after 20 min of idle only when a newer `advertise` proved the
+  peer online after `lastAskPublishedAt` or partial reply chunks arrived without
+  `isLast`. A newer `advertise` opening `gap-head` may also preempt a `descent`
+  ask idle for ≥ 2 min (likewise scheduling NIP-09 deletion of the old ask).
+- `helpers/window-message.js` rejects timeouts with an `Error`
+  (`code: 'WINDOW_MESSAGE_TIMEOUT'`) and grants a single 30 s wake-up grace
+  window when wall-clock drift exceeds 5 s (mobile/OS tab suspension).
