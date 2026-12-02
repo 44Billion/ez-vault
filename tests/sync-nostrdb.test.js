@@ -267,8 +267,17 @@ async function flushSeededPushChunks (records, options = {}) {
   }))
   if (afterEnsure) await afterEnsure(controller)
   await waitForCondition(() => timers.some(timer => timer.ms === 0))
-  const flush = timers.find(timer => timer.ms === 0)
-  assert.ok(flush)
+  const flush = {
+    ms: 0,
+    async fn () {
+      const due = timers.filter(timer => timer.ms === 0)
+      for (const timer of due) {
+        const index = timers.indexOf(timer)
+        if (index >= 0) timers.splice(index, 1)
+      }
+      await Promise.all(due.map(timer => timer.fn()))
+    }
+  }
   if (!deferFlush) await flush.fn()
   return { channelPubkey, controller, msg, timers, flush }
 }
@@ -4848,7 +4857,7 @@ test('nostrdb push classifies trusted metadata and separates priority lanes', as
   await controller.queuePush(OWNER, mediaChunk)
   await controller.queuePush(OWNER, publicEvent)
 
-  assert.deepEqual(timers.map(timer => timer.ms), [0])
+  assert.deepEqual(timers.map(timer => timer.ms), [0, 200])
   await timers.shift().fn()
   assert.equal(msg.sent.length, 1)
   assert.equal(msg.sent[0].options.payload.priority, undefined)

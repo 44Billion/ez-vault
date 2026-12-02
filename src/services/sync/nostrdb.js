@@ -120,6 +120,10 @@ const PUSH_CHUNK_OUTBOX_MAX_BYTES = 16 * 1024 * 1024
 const PUSH_RECOVERY_PAGE_SIZE = 200
 const PUSH_COALESCING_INDEX = 'byCoalescingKey'
 const PUSH_PRIORITIES = Object.freeze(['normal', 'lower', 'lowest'])
+const PUSH_FAST_PRIORITIES = Object.freeze(['normal'])
+const PUSH_BACKGROUND_PRIORITIES = Object.freeze(['lower', 'lowest'])
+const PUSH_BACKGROUND_YIELD_MAX_WAIT_MS = 2500
+const PUSH_BACKGROUND_YIELD_MAX_NORMAL_CHUNKS = 2
 const PUSH_PRIORITY_RANK = Object.freeze({
   normal: 2,
   lower: 1,
@@ -1049,10 +1053,20 @@ export function createNostrDbSyncController ({
   _relayPool = defaultRelayPool,
   _isOnline = defaultIsOnline,
   _onOnline = defaultOnOnline,
+  _pushBackgroundYieldMaxWaitMs = PUSH_BACKGROUND_YIELD_MAX_WAIT_MS,
+  _pushBackgroundYieldMaxNormalChunks = PUSH_BACKGROUND_YIELD_MAX_NORMAL_CHUNKS,
   getLaneMode = () => DEFAULT_NOSTRDB_LANE_MODE,
   onError = err => console.warn('nostrdb sync failed', err?.message ?? err)
 } = {}) {
   if (typeof getLaneMode !== 'function') throw new Error('INVALID_NOSTRDB_LANE_MODE_GETTER')
+  const pushBackgroundYieldMaxWaitMs = Number.isSafeInteger(_pushBackgroundYieldMaxWaitMs) &&
+    _pushBackgroundYieldMaxWaitMs > 0
+    ? _pushBackgroundYieldMaxWaitMs
+    : PUSH_BACKGROUND_YIELD_MAX_WAIT_MS
+  const pushBackgroundYieldMaxNormalChunks = Number.isSafeInteger(_pushBackgroundYieldMaxNormalChunks) &&
+    _pushBackgroundYieldMaxNormalChunks > 0
+    ? _pushBackgroundYieldMaxNormalChunks
+    : PUSH_BACKGROUND_YIELD_MAX_NORMAL_CHUNKS
   const subscriptions = new Map()
   const pushQueues = new Map()
   const pushOutboxes = new Map()
@@ -3679,7 +3693,8 @@ export function createNostrDbSyncController ({
     context = null,
     startIndex = 0,
     progressScope = null,
-    checkpoint = null
+    checkpoint = null,
+    schedulerClass = ''
   } = {}) {
     if (!events.length) return 0
     let imported = 0
@@ -3720,7 +3735,10 @@ export function createNostrDbSyncController ({
       try {
         // Synced rows stay app-neutral; CRDT merge uses deterministic sync
         // ordering instead of local authoring-time ordering.
-        const result = await db.add(event, { mergeSource: 'sync' })
+        const addOptions = schedulerClass
+          ? { mergeSource: 'sync', schedulerClass }
+          : { mergeSource: 'sync' }
+        const result = await db.add(event, addOptions)
         // A merged personal copy is rewritten under a new wrapper id; mark it
         // too so the peer is not asked for it again immediately.
         if (result?.storedEvent) markRecentSyncEvent(result.storedEvent)
@@ -3814,7 +3832,7 @@ export function createNostrDbSyncController ({
     }
 
     const { events, rejected } = parseJsonlEventsDetailed(payload.jsonl)
-    await ingestEvents(ownerPubkey, events, { context })
+    await ingestEvents(ownerPubkey, events, { context, schedulerClass: 'background' })
     throwIfHandlerAborted(context)
 
     if (pending) {
@@ -4193,11 +4211,85 @@ export function createNostrDbSyncController ({
     }
   }
 
+  function createPushLane (name, priorities) {
+    return {
+      name,
+      priorities,
+      timer: null,
+      timerAt: Infinity,
+      cooling: false,
+      flushing: false,
+      rerun: false
+    }
+  }
+
+  function pushLaneNameForPriority (priority) {
+    return priority === 'normal' ? 'normal' : 'background'
+  }
+
+  function isAnyPushLaneFlushing (queue) {
+    return Boolean(queue.lanes.normal.flushing || queue.lanes.background.flushing)
+  }
+
+  function clearPushLaneTimer (lane) {
+    if (lane.timer) _clearTimeout?.(lane.timer)
+    lane.timer = null
+    lane.timerAt = Infinity
+    lane.cooling = false
+  }
+
   function clearPushTimer (queue) {
-    if (queue.timer) _clearTimeout?.(queue.timer)
-    queue.timer = null
-    queue.timerAt = Infinity
-    queue.cooling = false
+    clearPushLaneTimer(queue.lanes.normal)
+    clearPushLaneTimer(queue.lanes.background)
+  }
+
+  function notifyPushNormalProgress (queue) {
+    if (!queue?.normalWaiters?.size) return
+    for (const waiter of [...queue.normalWaiters]) waiter()
+  }
+
+  function isPushNormalBusy (ownerPubkey, queue) {
+    if (pushQueues.get(ownerPubkey) !== queue) return false
+    if (queue.normalBusy) return true
+    const now = _nowMs()
+    if (Number.isFinite(queue.readyAt.normal) && queue.readyAt.normal <= now) return true
+    for (const chunk of queue.chunks.values()) {
+      if (chunk.priority === 'normal' && (chunk.retryAt || 0) <= now) return true
+    }
+    return false
+  }
+
+  async function yieldPushBackgroundForNormal (ownerPubkey, queue) {
+    if (!isPushNormalBusy(ownerPubkey, queue)) return
+    const startCompleted = queue.normalCompletedCount
+    await new Promise(resolve => {
+      let done = false
+      let timer = null
+      const finish = () => {
+        if (done) return
+        done = true
+        queue.normalWaiters.delete(onProgress)
+        if (timer) _clearTimeout?.(timer)
+        resolve()
+      }
+      const onProgress = () => {
+        if (pushQueues.get(ownerPubkey) !== queue ||
+            !isPushNormalBusy(ownerPubkey, queue) ||
+            queue.normalCompletedCount - startCompleted >= pushBackgroundYieldMaxNormalChunks) {
+          finish()
+        }
+      }
+      queue.normalWaiters.add(onProgress)
+      timer = _setTimeout(finish, pushBackgroundYieldMaxWaitMs)
+      timer?.unref?.()
+      onProgress()
+    })
+  }
+
+  function serializeQueueOutboxOp (queue, fn) {
+    const run = queue.outboxOpTail.then(fn, fn)
+    queue.outboxOpTail = run.then(() => {}, () => {})
+    return run
   }
 
   function parkPushQueue (ownerPubkey, queue, error = null) {
@@ -4210,7 +4302,7 @@ export function createNostrDbSyncController ({
     const capacityPush = supportsCapacityPush(runtime.messenger, status)
     if (!pushMayFlush(runtime.messenger, status) ||
         ((queue.waitingForResume || pausedFailure) && !capacityPush)) {
-      if (queue.flushing && queue.retryAt > _nowMs() && status?.paused !== true) {
+      if (isAnyPushLaneFlushing(queue) && queue.retryAt > _nowMs() && status?.paused !== true) {
         queue.waitingForResume = false
         return
       }
@@ -4218,7 +4310,7 @@ export function createNostrDbSyncController ({
       return
     }
     queue.waitingForResume = false
-    if (!queue.flushing) schedulePushWake(ownerPubkey, queue)
+    if (!isAnyPushLaneFlushing(queue)) schedulePushWake(ownerPubkey, queue)
   }
 
   function hasPushQueueWaitingForOnline () {
@@ -4285,9 +4377,15 @@ export function createNostrDbSyncController ({
           lower: Infinity,
           lowest: Infinity
         },
-        timer: null,
-        timerAt: Infinity,
-        cooling: false,
+        lanes: {
+          normal: createPushLane('normal', PUSH_FAST_PRIORITIES),
+          background: createPushLane('background', PUSH_BACKGROUND_PRIORITIES)
+        },
+        inFlightChunkIds: new Set(),
+        normalBusy: false,
+        normalCompletedCount: 0,
+        normalWaiters: new Set(),
+        outboxOpTail: Promise.resolve(),
         retryAt: 0,
         waitingForResume: false,
         waitingForOnline: false,
@@ -4300,8 +4398,6 @@ export function createNostrDbSyncController ({
         chunkRetryDelayMs: 1000,
         recovering: false,
         recoveryAgain: false,
-        flushing: false,
-        rerun: false,
         nextChunkIndex: 0
       }
       pushQueues.set(ownerPubkey, queue)
@@ -4538,33 +4634,91 @@ export function createNostrDbSyncController ({
     }
   }
 
-  function nextPushDueAt (ownerPubkey, queue) {
+  function hasPushLaneItems (queue, lane) {
+    for (const record of queue.events.values()) {
+      if (lane.priorities.includes(record.priority)) return true
+    }
+    for (const chunk of queue.chunks.values()) {
+      if (lane.priorities.includes(chunk.priority)) return true
+    }
+    return false
+  }
+
+  function nextPushDueAtForLane (ownerPubkey, queue, lane) {
     if (queue.waitingForOnline) return Infinity
     const status = runtime.messenger?.readStatus?.()
     if ((queue.waitingForResume || status?.paused === true) &&
         !supportsCapacityPush(runtime.messenger, status)) return Infinity
     if (!pushRuntime(ownerPubkey)) return Infinity
     const now = _nowMs()
-    if ((queue.retryAt || 0) > now) return queue.retryAt
+    if ((queue.retryAt || 0) > now) return hasPushLaneItems(queue, lane) ? queue.retryAt : Infinity
     let dueAt = Infinity
-    if (queue.eventBackpressure) {
-      dueAt = Math.min(dueAt, Math.max(now, queue.eventRetryAt || now))
-    }
+    let hasUnpersistedInLane = false
+    let hasPersistedInLane = false
+    let hasChunkInLane = false
     for (const record of queue.events.values()) {
-      if (!record.persisted) continue
+      if (!lane.priorities.includes(record.priority)) continue
+      if (!record.persisted) {
+        hasUnpersistedInLane = true
+        continue
+      }
+      hasPersistedInLane = true
       const readyAt = queue.readyAt[record.priority]
       if (Number.isFinite(readyAt)) dueAt = Math.min(dueAt, Math.max(now, readyAt))
     }
-    if (queue.chunkBackpressure && !queue.chunks.size) {
-      dueAt = Math.min(dueAt, Math.max(now, queue.chunkRetryAt || now))
+    if (queue.eventBackpressure && hasUnpersistedInLane) {
+      dueAt = Math.min(dueAt, Math.max(now, queue.eventRetryAt || now))
     }
     for (const chunk of queue.chunks.values()) {
+      if (!lane.priorities.includes(chunk.priority)) continue
+      hasChunkInLane = true
       dueAt = Math.min(dueAt, Math.max(now, chunk.retryAt || 0))
+    }
+    if (queue.chunkBackpressure && !hasChunkInLane && hasPersistedInLane) {
+      dueAt = Math.min(dueAt, Math.max(now, queue.chunkRetryAt || now))
     }
     return dueAt
   }
 
-  function schedulePushWake (ownerPubkey, queue) {
+  function schedulePushLaneWake (ownerPubkey, queue, lane) {
+    if (pushQueues.get(ownerPubkey) !== queue) return
+    if (lane.flushing) {
+      lane.rerun = true
+      return
+    }
+    const now = _nowMs()
+    const dueAt = nextPushDueAtForLane(ownerPubkey, queue, lane)
+    if (!Number.isFinite(dueAt)) {
+      clearPushLaneTimer(lane)
+      return
+    }
+    let trailingDueAt = Infinity
+    if (lane.name === 'background') {
+      for (const priority of lane.priorities) {
+        if (Number.isFinite(queue.readyAt[priority])) {
+          trailingDueAt = Math.min(trailingDueAt, Math.max(now, queue.readyAt[priority]))
+        }
+      }
+    }
+    const extendsTrailingWindow = dueAt > lane.timerAt && dueAt === trailingDueAt
+    if (lane.timer && lane.timerAt <= dueAt && !extendsTrailingWindow) return
+    clearPushLaneTimer(lane)
+    lane.cooling = true
+    lane.timerAt = dueAt
+    lane.timer = _setTimeout(async () => {
+      lane.timer = null
+      lane.timerAt = Infinity
+      lane.cooling = false
+      if (pushQueues.get(ownerPubkey) !== queue) return
+      if (hasPushLaneItems(queue, lane)) {
+        await flushPushLane(ownerPubkey, lane.name)
+        if (!lane.timer && !queue.waitingForResume) schedulePushLaneWake(ownerPubkey, queue, lane)
+      }
+    }, Math.max(0, dueAt - now))
+    lane.timer?.unref?.()
+  }
+
+  function schedulePushWake (ownerPubkey, queue, laneName = null) {
     if (pushQueues.get(ownerPubkey) !== queue) return
     if (queue.waitingForOnline) {
       clearPushTimer(queue)
@@ -4578,38 +4732,12 @@ export function createNostrDbSyncController ({
       return
     }
     if (queue.waitingForResume) queue.waitingForResume = false
-    if (queue.flushing) {
-      queue.rerun = true
+    if (laneName && queue.lanes[laneName]) {
+      schedulePushLaneWake(ownerPubkey, queue, queue.lanes[laneName])
       return
     }
-    const now = _nowMs()
-    const dueAt = nextPushDueAt(ownerPubkey, queue)
-    if (!Number.isFinite(dueAt)) {
-      clearPushTimer(queue)
-      return
-    }
-    let trailingDueAt = Infinity
-    for (const priority of ['lower', 'lowest']) {
-      if (Number.isFinite(queue.readyAt[priority])) {
-        trailingDueAt = Math.min(trailingDueAt, Math.max(now, queue.readyAt[priority]))
-      }
-    }
-    const extendsTrailingWindow = dueAt > queue.timerAt && dueAt === trailingDueAt
-    if (queue.timer && queue.timerAt <= dueAt && !extendsTrailingWindow) return
-    clearPushTimer(queue)
-    queue.cooling = true
-    queue.timerAt = dueAt
-    queue.timer = _setTimeout(async () => {
-      queue.timer = null
-      queue.timerAt = Infinity
-      queue.cooling = false
-      if (pushQueues.get(ownerPubkey) !== queue) return
-      if (queue.events.size > 0 || queue.chunks.size > 0) {
-        await flushPushQueue(ownerPubkey)
-        if (!queue.timer && !queue.waitingForResume) schedulePushWake(ownerPubkey, queue)
-      }
-    }, Math.max(0, dueAt - now))
-    queue.timer?.unref?.()
+    schedulePushLaneWake(ownerPubkey, queue, queue.lanes.normal)
+    schedulePushLaneWake(ownerPubkey, queue, queue.lanes.background)
   }
 
   function pushPriorityForEvent (ownerPubkey, event) {
@@ -4744,7 +4872,7 @@ export function createNostrDbSyncController ({
       parkPushQueue(ownerPubkey, queue)
       return true
     }
-    schedulePushWake(ownerPubkey, queue)
+    schedulePushWake(ownerPubkey, queue, pushLaneNameForPriority(priority))
     return true
   }
 
@@ -4770,8 +4898,9 @@ export function createNostrDbSyncController ({
     queue.recoveryAgain = true
   }
 
-  async function coalescePushChunkPair (ownerPubkey, queue) {
+  async function coalescePushChunkPair (ownerPubkey, queue, priorities = PUSH_PRIORITIES) {
     const chunks = [...queue.chunks.values()]
+      .filter(chunk => priorities.includes(chunk.priority) && !queue.inFlightChunkIds.has(chunk.id))
       .sort((left, right) => pushRecordOrder(left, right) || left.index - right.index)
     for (let index = 0; index < chunks.length - 1; index++) {
       const first = chunks[index]
@@ -4957,9 +5086,10 @@ export function createNostrDbSyncController ({
     }
   }
 
-  async function flushPushQueue (ownerPubkey) {
+  async function flushPushLane (ownerPubkey, laneName) {
     const queue = pushQueues.get(ownerPubkey)
-    if (!queue) return
+    const lane = queue?.lanes?.[laneName]
+    if (!queue || !lane) return
     if (queue.waitingForOnline) {
       ensureOnlinePushWake()
       return
@@ -4973,13 +5103,14 @@ export function createNostrDbSyncController ({
       return
     }
     queue.waitingForResume = false
-    if (queue.flushing) {
-      queue.rerun = true
+    if (lane.flushing) {
+      lane.rerun = true
       return
     }
 
     const current = () => pushQueues.get(ownerPubkey) === queue && runtime.messenger === target.messenger
-    queue.flushing = true
+    lane.flushing = true
+    if (laneName === 'normal') queue.normalBusy = true
     const flushStartedAt = _performanceNow()
     let publishedBytes = 0
     let sentChunks = 0
@@ -4991,27 +5122,35 @@ export function createNostrDbSyncController ({
           throw new Error('INVALID_CAPACITY_EGRESS')
         }
       }
-      await refreshPushOutboxes(ownerPubkey, queue)
-      await retryUnpersistedPushEvents(ownerPubkey, queue)
-      const now = _nowMs()
-      if ((queue.retryAt || 0) <= now) {
-        const canPack = !queue.chunkBackpressure || queue.chunkRetryAt <= now
-        if (canPack) {
-          for (const priority of PUSH_PRIORITIES) {
-            if (!current()) return
-            if (queue.readyAt[priority] > now) continue
-            const packed = await packPushPriority(ownerPubkey, queue, priority, target)
-            if (!packed) break
+      await serializeQueueOutboxOp(queue, async () => {
+        if (!current()) return
+        await refreshPushOutboxes(ownerPubkey, queue)
+        await retryUnpersistedPushEvents(ownerPubkey, queue)
+        const now = _nowMs()
+        if ((queue.retryAt || 0) <= now) {
+          const canPack = !queue.chunkBackpressure || queue.chunkRetryAt <= now
+          if (canPack) {
+            for (const priority of lane.priorities) {
+              if (!current()) return
+              if (queue.readyAt[priority] > now) continue
+              const packed = await packPushPriority(ownerPubkey, queue, priority, target)
+              if (!packed) break
+            }
           }
         }
-      }
-
-      if (current()) await coalescePushChunkPair(ownerPubkey, queue)
+        if (current()) await coalescePushChunkPair(ownerPubkey, queue, lane.priorities)
+      })
       if (!current()) return
       const chunks = [...queue.chunks.values()]
+        .filter(chunk => lane.priorities.includes(chunk.priority) && !queue.inFlightChunkIds.has(chunk.id))
         .sort((left, right) => pushRecordOrder(left, right) || left.index - right.index)
       for (const chunk of chunks) {
         if (!current()) return
+        if (laneName === 'background') {
+          await yieldPushBackgroundForNormal(ownerPubkey, queue)
+          if (!current()) return
+        }
+        if (!queue.chunks.has(chunk.id) || queue.inFlightChunkIds.has(chunk.id)) continue
         const currentStatus = target.messenger.readStatus?.()
         if (currentStatus?.paused === true &&
             !supportsCapacityPush(target.messenger, currentStatus)) {
@@ -5021,11 +5160,16 @@ export function createNostrDbSyncController ({
         if ((queue.retryAt || 0) > _nowMs()) break
         if ((chunk.retryAt || 0) > _nowMs()) continue
         const startedAt = runtime.debug ? _performanceNow() : 0
+        queue.inFlightChunkIds.add(chunk.id)
         try {
           const result = await sendPushChunk(ownerPubkey, queue, target, chunk, capacityEgress)
           if (result.paused) break
           sentChunks++
           publishedBytes += chunk.bytes
+          if (laneName === 'normal') {
+            queue.normalCompletedCount++
+            notifyPushNormalProgress(queue)
+          }
           emitDebug(runtime.debug, 'push-chunk', {
             code: NOSTRDB_SYNC_PUSH_CODE,
             priority: chunk.priority,
@@ -5097,6 +5241,8 @@ export function createNostrDbSyncController ({
             continue
           }
           break
+        } finally {
+          queue.inFlightChunkIds.delete(chunk.id)
         }
       }
       if (current() && !queue.chunks.size && !queue.events.size) {
@@ -5109,6 +5255,7 @@ export function createNostrDbSyncController ({
       }
       if (current() && (sentChunks > 0 || publishedBytes > 0)) {
         emitDebug(runtime.debug, 'push', {
+          lane: laneName,
           receiverCount: target.receiverPubkeys.length,
           chunkCount: sentChunks,
           bytes: publishedBytes,
@@ -5121,18 +5268,22 @@ export function createNostrDbSyncController ({
       }
     } finally {
       capacityEgress?.release()
-      queue.flushing = false
-      const rerun = queue.rerun
-      queue.rerun = false
+      lane.flushing = false
+      const rerun = lane.rerun
+      lane.rerun = false
+      if (laneName === 'normal') {
+        queue.normalBusy = false
+        notifyPushNormalProgress(queue)
+      }
       if (pushQueues.get(ownerPubkey) === queue) {
         if (rerun) {
-          Promise.resolve().then(() => flushPushQueue(ownerPubkey)).catch(report)
+          Promise.resolve().then(() => flushPushLane(ownerPubkey, laneName)).catch(report)
         } else {
           if (queue.recoveryAgain && !queue.eventBackpressure) {
             queue.recoveryAgain = false
             Promise.resolve().then(() => recoverPendingPushEvents(ownerPubkey)).catch(report)
           }
-          schedulePushWake(ownerPubkey, queue)
+          schedulePushLaneWake(ownerPubkey, queue, lane)
         }
       }
     }
@@ -5150,8 +5301,12 @@ export function createNostrDbSyncController ({
 
   async function clearPushOwner (ownerPubkey) {
     const queue = pushQueues.get(ownerPubkey)
-    if (queue) clearPushTimer(queue)
     pushQueues.delete(ownerPubkey)
+    if (queue) {
+      clearPushTimer(queue)
+      queue.normalBusy = false
+      notifyPushNormalProgress(queue)
+    }
     releaseOnlinePushWake()
     const outboxes = pushOutboxes.get(ownerPubkey)
     pushOutboxes.delete(ownerPubkey)
@@ -5492,8 +5647,16 @@ export function createNostrDbSyncController ({
       }
       queue.retryAt = 0
       if (queue.events.size > 0 || queue.chunks.size > 0) {
-        if (queue.flushing) queue.resumePending = true
-        else pushes.push(flushPushQueue(ownerPubkey).catch(report))
+        for (const laneName of ['normal', 'background']) {
+          const lane = queue.lanes[laneName]
+          if (!hasPushLaneItems(queue, lane)) continue
+          if (lane.flushing) {
+            lane.rerun = true
+            queue.resumePending = true
+          } else {
+            pushes.push(flushPushLane(ownerPubkey, laneName).catch(report))
+          }
+        }
       }
     }
     await Promise.all(pushes)
@@ -5536,10 +5699,13 @@ export function createNostrDbSyncController ({
 
   function stop () {
     for (const ownerPubkey of [...subscriptions.keys()]) stopSubscription(ownerPubkey)
-    for (const queue of pushQueues.values()) {
-      if (queue.timer) _clearTimeout?.(queue.timer)
-    }
+    const queues = [...pushQueues.values()]
     pushQueues.clear()
+    for (const queue of queues) {
+      clearPushTimer(queue)
+      queue.normalBusy = false
+      notifyPushNormalProgress(queue)
+    }
     for (const outboxes of pushOutboxes.values()) {
       Promise.resolve(outboxes).then(({ events, chunks }) => Promise.all([
         events.close?.(),

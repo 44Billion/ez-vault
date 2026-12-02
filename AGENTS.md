@@ -751,6 +751,12 @@ never app/launcher parameters. Do not cache raw DoubleDH intermediate secrets.
   yields between messages and between `db.add` calls inside `ingestEvents`,
   bounded by whichever finishes first: `normal` becoming idle, 2 `normal` items
   completing, or 2.5 s (zero wait when `normal` is idle).
+- Outbound NostrDB pushes (`nostrdb.js`) use the same two-lane model (`normal`
+  vs `background` for `lower`/`lowest`): `normal` packs and publishes without
+  waiting on in-flight background chunks, while `background` yields before each
+  chunk while `normal` is active (bounded by `normal` idle, 2 `normal` chunks,
+  or 2.5 s). `handleReply` passes `schedulerClass: 'background'` to `db.add`
+  while `handlePush` keeps normal write priority.
 - `nostrdb.js` does not reissue `published` asks still present on relays while a
   peer appears offline; it reissues (marking the old ask `deleting-ask` for
   NIP-09 deletion) after 20 min of idle only when a newer `advertise` proved the
