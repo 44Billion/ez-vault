@@ -767,3 +767,10 @@ never app/launcher parameters. Do not cache raw DoubleDH intermediate secrets.
 - `helpers/window-message.js` rejects timeouts with an `Error`
   (`code: 'WINDOW_MESSAGE_TIMEOUT'`) and grants a single 30 s wake-up grace
   window when wall-clock drift exceeds 5 s (mobile/OS tab suspension).
+- `<activity-log>` renders its `<table-saw>` table lazily only while its parent
+  `<accordion-panel > details>` is open (coalescing open-state log bursts at
+  250 ms) and tears the table down on collapse and on `resetVaultView()`. While
+  collapsed it keeps `[data-empty]` synced via `messenger-log.hasEntries()`
+  (backed by an in-memory existence cache + O(1) IDB `count()`) without reading
+  or decrypting log rows. `table-saw.js` reads `textContent` and caches header
+  `font-weight` to avoid forced synchronous layout on rebuilds.

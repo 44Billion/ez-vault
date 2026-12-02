@@ -39,6 +39,7 @@ const t = getT(activityLogLocales)
 const FIXTURES_URL = new URL('../services/messenger-log/fixtures.json', import.meta.url)
 
 const FLASH_MS = 1200
+const RENDER_THROTTLE_MS = 250
 
 const ICON_COPY = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667l0 -8.666" /><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" /></svg>'
 const ICON_CHECK = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5l10 -10" /></svg>'
@@ -473,28 +474,44 @@ export class ActivityLog extends HTMLElement {
   #unsubSecrets = null
   #unsubAccounts = null
   #unsubLocale = null
+  #accordionDetails = null
   #renderId = 0
+  #emptySyncId = 0
   #rendering = false
+  #rendered = false
+  #dirty = true
+  #renderTimer = null
   #entries = []
 
   connectedCallback () {
     injectComponentStyles('activity-log', STYLES)
     this.addEventListener('click', this.#onClick)
     this.addEventListener('toggle', this.#onToggle, true)
-    this.#unsub = log.subscribe(() => this.#render())
+    this.#bindAccordion()
+    this.#unsub = log.subscribe(() => this.#onLogChange())
     // Sealed entries inflate to their decrypted shape only while the vault
     // is unlocked; re-render on lock state changes so previews refresh.
-    this.#unsubSecrets = secrets.subscribe(() => this.#render())
-    this.#unsubAccounts = accountsStore.subscribe(() => this.#render())
-    this.#unsubLocale = subscribeLocaleChanged(() => this.#render())
-    this.#render()
+    this.#unsubSecrets = secrets.subscribe(() => this.#onStateChange())
+    this.#unsubAccounts = accountsStore.subscribe(() => this.#onStateChange())
+    this.#unsubLocale = subscribeLocaleChanged(() => this.#onStateChange())
+    if (this.#isExpanded()) {
+      this.#renderNow()
+    } else {
+      this.#syncEmptyState()
+    }
   }
 
   disconnectedCallback () {
     ++this.#renderId
+    ++this.#emptySyncId
+    clearTimeout(this.#renderTimer)
+    this.#renderTimer = null
     this.#entries = []
+    this.#rendered = false
+    this.#dirty = true
     this.removeEventListener('click', this.#onClick)
     this.removeEventListener('toggle', this.#onToggle, true)
+    this.#unbindAccordion()
     this.#unsub?.()
     this.#unsub = null
     this.#unsubSecrets?.()
@@ -505,7 +522,106 @@ export class ActivityLog extends HTMLElement {
     this.#unsubLocale = null
   }
 
-  #render () {
+  collapse () {
+    ++this.#renderId
+    clearTimeout(this.#renderTimer)
+    this.#renderTimer = null
+    this.#entries = []
+    this.#rendered = false
+    this.#dirty = true
+    this.replaceChildren()
+    if (this.#accordionDetails?.open) {
+      this.#accordionDetails.open = false
+    }
+  }
+
+  #bindAccordion () {
+    this.#unbindAccordion()
+    const details = this.closest?.('accordion-panel > details') ?? null
+    if (!details) return
+    this.#accordionDetails = details
+    details.addEventListener('toggle', this.#onAccordionToggle)
+  }
+
+  #unbindAccordion () {
+    if (!this.#accordionDetails) return
+    this.#accordionDetails.removeEventListener('toggle', this.#onAccordionToggle)
+    this.#accordionDetails = null
+  }
+
+  #isExpanded () {
+    if (!this.#accordionDetails) {
+      // Wait for an un-upgraded accordion-panel ancestor to wrap us in <details>
+      // before rendering 100 rows eagerly while collapsed.
+      const panel = this.closest?.('accordion-panel')
+      if (panel) return panel.hasAttribute('open')
+      return true
+    }
+    return this.#accordionDetails.open === true
+  }
+
+  #onAccordionToggle = () => {
+    if (!this.isConnected) return
+    if (this.#isExpanded()) {
+      if (this.#dirty || !this.#rendered) this.#renderNow()
+    } else {
+      ++this.#renderId
+      clearTimeout(this.#renderTimer)
+      this.#renderTimer = null
+      this.#entries = []
+      this.#rendered = false
+      this.#dirty = true
+      this.replaceChildren()
+    }
+  }
+
+  #onLogChange () {
+    this.#dirty = true
+    if (!this.#isExpanded()) {
+      this.#syncEmptyState()
+      return
+    }
+    this.#scheduleRender()
+  }
+
+  #onStateChange () {
+    this.#dirty = true
+    if (!this.#isExpanded()) {
+      this.#syncEmptyState()
+      return
+    }
+    this.#renderNow()
+  }
+
+  #scheduleRender () {
+    if (this.#renderTimer !== null) return
+    this.#renderTimer = setTimeout(() => {
+      this.#renderTimer = null
+      if (!this.isConnected || !this.#isExpanded()) return
+      this.#renderNow()
+    }, RENDER_THROTTLE_MS)
+  }
+
+  #syncEmptyState () {
+    const syncId = ++this.#emptySyncId
+    const run = async () => {
+      let hasAny = await log.hasEntries()
+      if (!hasAny && DEV_MODE) {
+        const fixtures = await loadFixtures()
+        hasAny = fixtures.length > 0
+      }
+      if (!this.isConnected || syncId !== this.#emptySyncId || this.#isExpanded()) return
+      const isEmpty = !hasAny
+      if (this.hasAttribute('data-empty') !== isEmpty) {
+        this.toggleAttribute('data-empty', isEmpty)
+      }
+    }
+    run().catch(error => console.warn('activity-log empty check failed', error))
+  }
+
+  #renderNow () {
+    clearTimeout(this.#renderTimer)
+    this.#renderTimer = null
     ++this.#renderId
     if (this.#rendering) return
     this.#rendering = true
@@ -516,8 +632,9 @@ export class ActivityLog extends HTMLElement {
         let id
         do {
           id = this.#renderId
+          if (!this.#isExpanded()) return
           await this.#renderEntries(id)
-        } while (this.isConnected && id !== this.#renderId)
+        } while (this.isConnected && this.#isExpanded() && id !== this.#renderId)
       } finally { this.#rendering = false }
     }
     run().catch(error => console.warn('activity-log render failed', error))
@@ -527,12 +644,14 @@ export class ActivityLog extends HTMLElement {
     let entries = await log.list()
     if (DEV_MODE) {
       const fixtures = await loadFixtures()
-      if (!this.isConnected || id !== this.#renderId) return
+      if (!this.isConnected || !this.#isExpanded() || id !== this.#renderId) return
       entries = [...entries, ...fixtures].sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0))
     }
-    if (!this.isConnected || id !== this.#renderId) return
+    if (!this.isConnected || !this.#isExpanded() || id !== this.#renderId) return
 
     this.#entries = entries
+    this.#dirty = false
+    this.#rendered = true
     if (entries.length === 0) {
       // [data-empty] hides the wrapping accordion-panel via :has() so the
       // user doesn't see an empty disclosure. Keep the inner empty-state

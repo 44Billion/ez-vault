@@ -92,6 +92,7 @@ setVaultViewShell({
   list,
   addPanel,
   syncPanel,
+  activityLog: document.querySelector('activity-log'),
   toolbarButtons: [createBtn, addBtn, syncBtn, lockButton]
 })
 

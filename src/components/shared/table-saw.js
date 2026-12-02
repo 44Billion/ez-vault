@@ -164,22 +164,23 @@ table-saw.${this._id} {
 	addHeaders() {
 		let headerCells = this.querySelectorAll("thead th");
 		let labels = Array.from(headerCells).map((cell, index) => {
-			// Set headers to be bold (if headers are bold)
+			// Set headers to be bold (if headers are bold). Cache the first
+			// resolved weight to avoid repeated forced style recalcs on rebuilds.
 			if(index === 0) {
-				let styles = window.getComputedStyle(cell);
-				if(styles) {
-					// Copy other styles?
-					let bold = styles.getPropertyValue("font-weight");
+				let bold = Tablesaw._cachedBold;
+				if(bold === undefined) {
+					let styles = window.getComputedStyle(cell);
+					bold = styles ? styles.getPropertyValue("font-weight") : "";
+					if(bold) {
+						Tablesaw._cachedBold = bold;
+					}
+				}
+				if(bold) {
 					this.setBold(bold);
 				}
 			}
 
-			let label = cell.innerText.trim();
-			if (label === "") {
-				label = cell.textContent.trim();
-			}
-
-			return label;
+			return cell.textContent.trim();
 		});
 
 		if(labels.length === 0) {

@@ -11,6 +11,7 @@ export function resetVaultView () {
     list,
     addPanel,
     syncPanel,
+    activityLog,
     toolbarButtons = []
   } = shell
 
@@ -19,6 +20,7 @@ export function resetVaultView () {
   // owner instead of duplicating that lifecycle in the messenger.
   addPanel?.querySelector('button[data-action="cancel"]')?.click()
   syncPanel?.close()
+  activityLog?.collapse?.()
 
   for (const avatar of list?.querySelectorAll('account-avatar[mode="creating"]') ?? []) {
     avatar.querySelector('button[data-action="cancel-create"]')?.click()

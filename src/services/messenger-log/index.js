@@ -5,6 +5,7 @@ import { createLogBackoff, reportLogFailure } from './recovery.js'
 import {
   appendMessengerLog,
   clearMessengerLogs,
+  hasMessengerLogs,
   listMessengerLogs,
   removeMessengerLogsForPubkey,
   updateMessengerLogAppMetadata
@@ -187,6 +188,10 @@ export function appendInBackground (entry) {
 
 export async function flush () {
   await Promise.all([...pending])
+}
+
+export async function hasEntries () {
+  return hasMessengerLogs()
 }
 
 export async function list (options = {}) {

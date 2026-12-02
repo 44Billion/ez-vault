@@ -37,13 +37,17 @@ test('resetVaultView delegates teardown to every owning flow and restores toolba
   const syncPanel = {
     close: () => calls.push('close-sync')
   }
+  const activityLog = {
+    collapse: () => calls.push('collapse-activity-log')
+  }
 
-  setVaultViewShell({ list, addPanel, syncPanel, toolbarButtons: buttons })
+  setVaultViewShell({ list, addPanel, syncPanel, activityLog, toolbarButtons: buttons })
   resetVaultView()
 
   assert.deepEqual(calls, [
     'cancel-add',
     'close-sync',
+    'collapse-activity-log',
     'cancel-create',
     'cancel-edit',
     'exit-selection'

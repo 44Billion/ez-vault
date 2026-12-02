@@ -96,6 +96,7 @@ let database = null
 let storageClosed = false
 let mutationTail = Promise.resolve()
 let accountCache = []
+let messengerLogHasEntries = null
 const stateCache = new Map()
 const recordCaches = new Map([
   [REVOCATION_ROTATIONS_STORE, []],
@@ -497,7 +498,10 @@ export async function appendMessengerLog (entry, {
     }
     await logRequest(tx, 'usage-write', 'put', [{ key: LOG_USAGE_KEY, value: usage }], { store: STATE_STORE })
     return id
-  }, prepared.appKey)
+  }, prepared.appKey).then(id => {
+    messengerLogHasEntries = true
+    return id
+  })
 }
 
 // Fill presentation gaps (name/icon/alias) in an existing app identity with
@@ -561,16 +565,28 @@ function cursorPage (tx, { beforeId, limit }) {
   })
 }
 
+export async function hasMessengerLogs () {
+  if (messengerLogHasEntries !== null) return messengerLogHasEntries
+  await initializeStorage()
+  const count = await transaction([MESSENGER_LOG_STORE], 'readonly', tx =>
+    run('count', [], MESSENGER_LOG_STORE, null, { tx })
+  )
+  messengerLogHasEntries = count > 0
+  return messengerLogHasEntries
+}
+
 export async function listMessengerLogs ({ beforeId, limit = 100 } = {}) {
   await initializeStorage()
   const pageSize = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)))
-  return transaction([MESSENGER_LOG_STORE], 'readonly', tx => cursorPage(tx, { beforeId, limit: pageSize }))
+  const records = await transaction([MESSENGER_LOG_STORE], 'readonly', tx => cursorPage(tx, { beforeId, limit: pageSize }))
+  if (beforeId === undefined) messengerLogHasEntries = records.length > 0
+  return records
 }
 
 export async function removeMessengerLogsForPubkey (pubkey) {
   if (!pubkey) return 0
   await initializeStorage()
-  return logMutation('remove', async (tx, discarded, unreadable) => {
+  const removed = await logMutation('remove', async (tx, discarded, unreadable) => {
     let usage = await readLogUsage(tx, 'remove')
     const keys = await logRequest(tx, 'remove', 'getAllKeys', [pubkey], { index: 'byPubkey' })
     for (const id of keys) usage = await removeLogInTransaction(tx, id, usage, 'remove', discarded, unreadable)
@@ -578,14 +594,17 @@ export async function removeMessengerLogsForPubkey (pubkey) {
     await logRequest(tx, 'remove', 'put', [{ key: LOG_USAGE_KEY, value: usage }], { store: STATE_STORE })
     return keys.length
   })
+  if (removed > 0) messengerLogHasEntries = null
+  return removed
 }
 
 export async function clearMessengerLogs () {
   await initializeStorage()
-  return logMutation('clear', async tx => {
+  await logMutation('clear', async tx => {
     await logRequest(tx, 'clear', 'clear', [])
     await logRequest(tx, 'clear', 'put', [{ key: LOG_USAGE_KEY, value: 0 }], { store: STATE_STORE })
   })
+  messengerLogHasEntries = false
 }
 
 export function readRecords (storeName) {
@@ -640,6 +659,7 @@ export async function closeStorage ({ terminal = false } = {}) {
   readyPromise = null
   mutationTail = Promise.resolve()
   accountCache = []
+  messengerLogHasEntries = null
   stateCache.clear()
   recordCaches.set(REVOCATION_ROTATIONS_STORE, [])
   recordCaches.set(NOSTRDB_SYNC_STORE, [])
