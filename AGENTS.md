@@ -763,6 +763,12 @@ never app/launcher parameters. Do not cache raw DoubleDH intermediate secrets.
   peer online after `lastAskPublishedAt` or partial reply chunks arrived without
   `isLast`. A newer `advertise` opening `gap-head` may also preempt a `descent`
   ask idle for ≥ 2 min (likewise scheduling NIP-09 deletion of the old ask).
+- `sync/index.js` tracks pending announcements and retries independently across
+  content keys, NostrDB range advertisements, and trusted-signer state:
+  `onRangeChanged` schedules only `announceRange`, `onContentKeyChange`
+  schedules only `announceContentKeys`, and `trustedSigners_state_v1` is
+  published only on full announcements (startup, trusted-signer changes,
+  online/resume recovery, periodic interval) or its own retry deadline.
   Active `queryExchangePresence` checks evaluate presence only on the channel's
   configured relays (`relaysForChannel`), ignoring unrelated legacy mirror
   relays so an expired ask republishes promptly, while `deleting-*` records

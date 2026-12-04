@@ -297,12 +297,22 @@ export function createSyncController ({
   let contentKeyAskRetryTimer = null
   let contentKeyAskRetryAt = 0
   let channelConfiguration = null
+  function createOwnerAnnouncementState () {
+    return {
+      pending: new Set(),
+      retryAtByOwner: new Map(),
+      waitingForOnline: new Set(),
+      waitingForResume: new Set()
+    }
+  }
   let announceTimer = null
   let announceTimerAt = 0
   let announceInterval = null
   let stopOnlineAnnouncements = null
-  const ownersWaitingForOnline = new Set()
-  const ownersWaitingForResume = new Set()
+  const contentKeyAnnouncements = createOwnerAnnouncementState()
+  const rangeAnnouncements = createOwnerAnnouncementState()
+  const ownerAnnouncementStates = [contentKeyAnnouncements, rangeAnnouncements]
+  let pendingTrustedAnnounce = false
   let trustedWaitingForOnline = false
   let trustedWaitingForResume = false
   let pendingResetInterval = false
@@ -315,8 +325,6 @@ export function createSyncController ({
   let quarantineReplayLifecycle = 0
   let trustedAnnounceRetryAt = 0
   let messengerStateMonitor = null
-  const pendingAnnounceOwners = new Set()
-  const announceRetryAtByOwner = new Map()
   const unsubscribers = []
   const channelPubkeyByOwnerPubkey = new Map()
   const ownerPubkeyByChannelPubkey = new Map()
@@ -363,7 +371,11 @@ export function createSyncController ({
       channelPubkeyForOwner,
       channelSignerFor: channelPubkey => channelSignerByChannelPubkey.get(channelPubkey) || null,
       relaysForChannel: channelPubkey => [...(relaySetByChannelPubkey.get(channelPubkey) || [])],
-      onRangeChanged: ownerPubkey => scheduleAnnounce(ownerPubkey),
+      onRangeChanged: ownerPubkey => scheduleAnnounce(ownerPubkey, {
+        contentKeys: false,
+        range: true,
+        trusted: false
+      }),
       ownerPubkeys: new Set(nostrDbOwnerPubkeys(_store)),
       trustedSigners: _trustedSigners,
       onError,
@@ -779,7 +791,7 @@ export function createSyncController ({
       !messenger || messenger !== monitor.messenger) return
     if (channelConfiguration || refreshPromise) return
     monitor.resumePending = false
-    ownersWaitingForResume.clear()
+    for (const state of ownerAnnouncementStates) state.waitingForResume.clear()
     trustedWaitingForResume = false
     scheduleAnnounceAll({ immediate: true, resetInterval: true })
     nostrDbSync.resumeAfterPause(nostrDbRuntimeContext()).catch(onError)
@@ -1071,14 +1083,17 @@ export function createSyncController ({
     announceInterval = null
     pendingResetInterval = false
     trustedAnnounceRetryAt = 0
-    announceRetryAtByOwner.clear()
-    ownersWaitingForOnline.clear()
-    ownersWaitingForResume.clear()
+    for (const state of ownerAnnouncementStates) {
+      state.retryAtByOwner.clear()
+      state.waitingForOnline.clear()
+      state.waitingForResume.clear()
+      if (clearPending) state.pending.clear()
+    }
     trustedWaitingForOnline = false
     trustedWaitingForResume = false
+    if (clearPending) pendingTrustedAnnounce = false
     stopOnlineAnnouncements?.()
     stopOnlineAnnouncements = null
-    if (clearPending) pendingAnnounceOwners.clear()
   }
 
   function waitForOnlineAnnouncements () {
@@ -1087,8 +1102,10 @@ export function createSyncController ({
       const stop = _onOnline(() => {
         stopOnlineAnnouncements = null
         stop?.()
-        ownersWaitingForOnline.clear()
-        ownersWaitingForResume.clear()
+        for (const state of ownerAnnouncementStates) {
+          state.waitingForOnline.clear()
+          state.waitingForResume.clear()
+        }
         trustedWaitingForOnline = false
         trustedWaitingForResume = false
         if (initialized && messenger && _secrets.isUnlocked()) {
@@ -1134,13 +1151,17 @@ export function createSyncController ({
 
   function scheduleNextAnnouncementRetry (id) {
     const now = _now()
-    const deadlines = [...pendingAnnounceOwners]
-      .filter(ownerPubkey =>
-        !ownersWaitingForOnline.has(ownerPubkey) &&
-        !ownersWaitingForResume.has(ownerPubkey))
-      .map(ownerPubkey => announceRetryAtByOwner.get(ownerPubkey) || 0)
-      .concat(trustedWaitingForOnline || trustedWaitingForResume ? [] : [trustedAnnounceRetryAt])
-      .filter(retryAt => retryAt > now)
+    const deadlines = []
+    for (const state of ownerAnnouncementStates) {
+      for (const ownerPubkey of state.pending) {
+        if (state.waitingForOnline.has(ownerPubkey) || state.waitingForResume.has(ownerPubkey)) continue
+        const retryAt = state.retryAtByOwner.get(ownerPubkey) || 0
+        if (retryAt > now) deadlines.push(retryAt)
+      }
+    }
+    if (pendingTrustedAnnounce && !trustedWaitingForOnline && !trustedWaitingForResume && trustedAnnounceRetryAt > now) {
+      deadlines.push(trustedAnnounceRetryAt)
+    }
     if (deadlines.length) armAnnouncementTimer(id, Math.min(...deadlines))
   }
 
@@ -1157,6 +1178,55 @@ export function createSyncController ({
     if (announceInterval) _clearInterval(announceInterval)
     announceInterval = null
     if (messenger && _secrets.isUnlocked()) ensureAnnouncementInterval()
+  }
+
+  async function flushOwnerAnnouncements (id, state, {
+    currentMessenger,
+    receivers,
+    ownerChannels,
+    readyOwners,
+    now,
+    publish
+  }) {
+    const owners = state.pending.has(ANNOUNCE_ALL)
+      ? nsecOwnerPubkeys(_store)
+      : [...state.pending]
+    state.pending.clear()
+    if (!receivers.length) return true
+    for (const ownerPubkey of owners) {
+      if (!isCurrentLifecycle(id)) return false
+      const retryAt = state.retryAtByOwner.get(ownerPubkey) || 0
+      if (retryAt > now) {
+        state.pending.add(ownerPubkey)
+        continue
+      }
+      const channelPubkey = ownerChannels.get(ownerPubkey)
+      if (!readyOwners.has(ownerPubkey) || !channelPubkey) {
+        state.pending.add(ownerPubkey)
+        emitDebug('announce-deferred', {
+          ownerPubkey,
+          reason: channelBuildFailuresByOwner.has(ownerPubkey) ? 'channel-build-failed' : 'channel-not-ready'
+        })
+        continue
+      }
+      try {
+        await publish({ currentMessenger, channelPubkey, ownerPubkey, receivers })
+        state.retryAtByOwner.delete(ownerPubkey)
+        state.waitingForOnline.delete(ownerPubkey)
+        state.waitingForResume.delete(ownerPubkey)
+      } catch (err) {
+        state.pending.add(ownerPubkey)
+        const advice = announcementRetryAt(err, now)
+        if (advice.waitForOnline) state.waitingForOnline.add(ownerPubkey)
+        else state.waitingForOnline.delete(ownerPubkey)
+        if (advice.waitForResume) state.waitingForResume.add(ownerPubkey)
+        else state.waitingForResume.delete(ownerPubkey)
+        if (advice.retryAt) state.retryAtByOwner.set(ownerPubkey, advice.retryAt)
+        else state.retryAtByOwner.delete(ownerPubkey)
+        onError(err)
+      }
+    }
+    return true
   }
 
   async function flushAnnouncements (id = lifecycleId) {
@@ -1178,67 +1248,45 @@ export function createSyncController ({
     const readyOwners = new Set(readyOwnerPubkeys)
     const hasSignerSyncTargets = peerChannels.size > 0
     if (!receivers.length && !hasSignerSyncTargets) {
-      pendingAnnounceOwners.clear()
+      for (const state of ownerAnnouncementStates) state.pending.clear()
+      pendingTrustedAnnounce = false
       return
     }
 
-    const owners = pendingAnnounceOwners.has(ANNOUNCE_ALL)
-      ? nsecOwnerPubkeys(_store)
-      : [...pendingAnnounceOwners]
-    pendingAnnounceOwners.clear()
     const now = _now()
+    const shared = { currentMessenger, receivers, ownerChannels, readyOwners, now }
 
-    if (receivers.length) {
-      for (const ownerPubkey of owners) {
-        if (!isCurrentLifecycle(id)) return
-        const retryAt = announceRetryAtByOwner.get(ownerPubkey) || 0
-        if (retryAt > now) {
-          pendingAnnounceOwners.add(ownerPubkey)
-          continue
-        }
-        const channelPubkey = ownerChannels.get(ownerPubkey)
-        if (!readyOwners.has(ownerPubkey) || !channelPubkey) {
-          pendingAnnounceOwners.add(ownerPubkey)
-          emitDebug('announce-deferred', {
-            ownerPubkey,
-            reason: channelBuildFailuresByOwner.has(ownerPubkey) ? 'channel-build-failed' : 'channel-not-ready'
-          })
-          continue
-        }
-        try {
-          await assertPublished(await _contentKeys.announceContentKeys({
-            messenger: currentMessenger,
-            channelPubkey,
-            ownerPubkey,
-            receiverPubkeys: receivers,
-            debug
-          }))
-          if (HEX32.test(ownerPubkey)) {
-            await assertPublished(await nostrDbSync.announceRange({
-              messenger: currentMessenger,
-              channelPubkey,
-              ownerPubkey,
-              receiverPubkeys: receivers,
-              debug
-            }))
-          }
-          announceRetryAtByOwner.delete(ownerPubkey)
-          ownersWaitingForOnline.delete(ownerPubkey)
-          ownersWaitingForResume.delete(ownerPubkey)
-        } catch (err) {
-          pendingAnnounceOwners.add(ownerPubkey)
-          const advice = announcementRetryAt(err, now)
-          if (advice.waitForOnline) ownersWaitingForOnline.add(ownerPubkey)
-          else ownersWaitingForOnline.delete(ownerPubkey)
-          if (advice.waitForResume) ownersWaitingForResume.add(ownerPubkey)
-          else ownersWaitingForResume.delete(ownerPubkey)
-          if (advice.retryAt) announceRetryAtByOwner.set(ownerPubkey, advice.retryAt)
-          else announceRetryAtByOwner.delete(ownerPubkey)
-          onError(err)
-        }
+    const continuedAfterKeys = await flushOwnerAnnouncements(id, contentKeyAnnouncements, {
+      ...shared,
+      publish: async ({ currentMessenger: m, channelPubkey, ownerPubkey, receivers: r }) => {
+        await assertPublished(await _contentKeys.announceContentKeys({
+          messenger: m,
+          channelPubkey,
+          ownerPubkey,
+          receiverPubkeys: r,
+          debug
+        }))
       }
-    }
-    if (!trustedAnnounceRetryAt || trustedAnnounceRetryAt <= now) {
+    })
+    if (!continuedAfterKeys) return
+
+    const continuedAfterRanges = await flushOwnerAnnouncements(id, rangeAnnouncements, {
+      ...shared,
+      publish: async ({ currentMessenger: m, channelPubkey, ownerPubkey, receivers: r }) => {
+        if (!HEX32.test(ownerPubkey)) return
+        await assertPublished(await nostrDbSync.announceRange({
+          messenger: m,
+          channelPubkey,
+          ownerPubkey,
+          receiverPubkeys: r,
+          debug
+        }))
+      }
+    })
+    if (!continuedAfterRanges) return
+
+    if (pendingTrustedAnnounce && (!trustedAnnounceRetryAt || trustedAnnounceRetryAt <= now)) {
+      pendingTrustedAnnounce = false
       try {
         await _trustedSignerSync.announceTrustedSignerState({
           messenger: currentMessenger,
@@ -1252,6 +1300,7 @@ export function createSyncController ({
         trustedWaitingForOnline = false
         trustedWaitingForResume = false
       } catch (err) {
+        pendingTrustedAnnounce = true
         const advice = announcementRetryAt(err, now)
         trustedWaitingForOnline = advice.waitForOnline
         trustedWaitingForResume = advice.waitForResume
@@ -1263,19 +1312,31 @@ export function createSyncController ({
     scheduleNextAnnouncementRetry(id)
   }
 
-  function scheduleAnnounce (ownerPubkey, { immediate = false, resetInterval = false } = {}) {
+  function scheduleAnnounce (ownerPubkey, {
+    immediate = false,
+    resetInterval = false,
+    contentKeys = true,
+    range = true,
+    trusted = !ownerPubkey
+  } = {}) {
     if (!initialized) return
     const id = lifecycleId
-    if (ownerPubkey) pendingAnnounceOwners.add(ownerPubkey)
-    else pendingAnnounceOwners.add(ANNOUNCE_ALL)
+    const targetOwner = ownerPubkey || ANNOUNCE_ALL
+    if (contentKeys) contentKeyAnnouncements.pending.add(targetOwner)
+    if (range) rangeAnnouncements.pending.add(targetOwner)
+    if (trusted) pendingTrustedAnnounce = true
     pendingResetInterval = pendingResetInterval || resetInterval
     const now = _now()
     let at = now + (immediate ? 0 : ANNOUNCE_DEBOUNCE_MS)
-    for (const pendingOwner of pendingAnnounceOwners) {
-      const retryAt = announceRetryAtByOwner.get(pendingOwner) || 0
-      if (retryAt > now) at = Math.min(at, retryAt)
+    for (const state of ownerAnnouncementStates) {
+      for (const pendingOwner of state.pending) {
+        const retryAt = state.retryAtByOwner.get(pendingOwner) || 0
+        if (retryAt > now) at = Math.min(at, retryAt)
+      }
     }
-    if (trustedAnnounceRetryAt > now) at = Math.min(at, trustedAnnounceRetryAt)
+    if (pendingTrustedAnnounce && trustedAnnounceRetryAt > now) {
+      at = Math.min(at, trustedAnnounceRetryAt)
+    }
     armAnnouncementTimer(id, at)
   }
 
@@ -1287,7 +1348,13 @@ export function createSyncController ({
     if (!_secrets.isUnlocked()) return
     if (!messenger) refresh()
     else messenger.retryPendingDecryptions?.().catch(onError)
-    scheduleAnnounce(ownerPubkey, { immediate: true, resetInterval: true })
+    scheduleAnnounce(ownerPubkey, {
+      immediate: true,
+      resetInterval: true,
+      contentKeys: true,
+      range: false,
+      trusted: false
+    })
     scheduleContentKeyAskRetry()
   }
 
@@ -1302,7 +1369,11 @@ export function createSyncController ({
       readyOwnerPubkeys: new Set([...readyOwnerPubkeys].filter(pubkey => HEX32.test(pubkey))),
       channelSignerFor: channelPubkey => channelSignerByChannelPubkey.get(channelPubkey) || null,
       relaysForChannel: channelPubkey => [...(relaySetByChannelPubkey.get(channelPubkey) || [])],
-      onRangeChanged: ownerPubkey => scheduleAnnounce(ownerPubkey),
+      onRangeChanged: ownerPubkey => scheduleAnnounce(ownerPubkey, {
+        contentKeys: false,
+        range: true,
+        trusted: false
+      }),
       debug
     }
   }

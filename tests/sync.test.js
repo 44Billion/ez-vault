@@ -1771,6 +1771,136 @@ test('sync announcement retries are independent per owner and honor circuit dead
   controller.close()
 })
 
+test('decouples range, content-key, and trusted-signer announcement triggers', async () => {
+  let now = 1_000_000
+  const owner = 'a'.repeat(64)
+  const timers = new Set()
+  const intervals = []
+  const contentKeyListeners = []
+  let nostrDbContext = null
+  let contentKeyCalls = 0
+  let rangeCalls = 0
+  let trustedCalls = 0
+  let failNextTrusted = false
+
+  class FakeMessenger {
+    async init () { return this }
+    async update () { return this }
+    nextMessage () { return null }
+    close () {}
+  }
+
+  const trustedStub = createSubscribable({
+    list: () => [{ pubkey: 'trusted1', platform: 'Laptop', status: 'trusted', updatedAt: 1 }]
+  })
+
+  const controller = createSyncController({
+    MessengerClass: FakeMessenger,
+    _store: createSubscribable({ list: () => [{ type: 'nsec', pubkey: owner }] }),
+    _secrets: createSubscribable({
+      isUnlocked: () => true,
+      getDeviceSigner: async () => signer('device'),
+      subscribeContentKeys: fn => {
+        contentKeyListeners.push(fn)
+        return () => {}
+      }
+    }),
+    _trustedSigners: trustedStub,
+    _claimSigner: () => signer(owner),
+    _contentKeys: {
+      resetDebugSources: () => {},
+      handleMessage: async () => false,
+      announceContentKeys: async () => { contentKeyCalls++ }
+    },
+    _trustedSignerSync: {
+      announceTrustedSignerState: async () => {
+        trustedCalls++
+        if (failNextTrusted) {
+          failNextTrusted = false
+          throw Object.assign(new Error('rate-limited: wait'), { retryAt: now + 5000 })
+        }
+      },
+      handleMessage: async () => false
+    },
+    _createNostrDbSyncController: () => ({
+      announceRange: async () => { rangeCalls++ },
+      handleMessage: async () => false,
+      ensureSubscriptions: ctx => { nostrDbContext = ctx },
+      requestAppBackfill: () => true,
+      stop: () => {}
+    }),
+    _now: () => now,
+    _setTimeout: (fn, ms) => {
+      const timer = { fn, ms, at: now + ms }
+      timers.add(timer)
+      return timer
+    },
+    _clearTimeout: timer => timers.delete(timer),
+    _setInterval: (fn, ms) => {
+      const interval = { fn, ms }
+      intervals.push(interval)
+      return interval
+    },
+    _clearInterval: () => {},
+    onError: () => {}
+  })
+
+  const flushNextTimer = async () => {
+    const [timer] = [...timers].sort((a, b) => a.at - b.at)
+    assert.ok(timer)
+    timers.delete(timer)
+    now = Math.max(now, timer.at)
+    await timer.fn()
+  }
+
+  await controller.init()
+  assert.ok(nostrDbContext?.onRangeChanged)
+
+  // Initial ANNOUNCE_ALL publishes all three once.
+  await flushNextTimer()
+  assert.equal(contentKeyCalls, 1)
+  assert.equal(rangeCalls, 1)
+  assert.equal(trustedCalls, 1)
+
+  // NostrDB range changes announce only range, never content keys or trusted signers.
+  nostrDbContext.onRangeChanged(owner)
+  await flushNextTimer()
+  assert.equal(rangeCalls, 2)
+  assert.equal(contentKeyCalls, 1)
+  assert.equal(trustedCalls, 1)
+
+  // Content key changes announce only content keys, never range or trusted signers.
+  for (const fn of contentKeyListeners) fn(owner)
+  await flushNextTimer()
+  assert.equal(contentKeyCalls, 2)
+  assert.equal(rangeCalls, 2)
+  assert.equal(trustedCalls, 1)
+
+  // Trusted signer changes trigger a full announce; a failed trusted announce retries only trusted.
+  failNextTrusted = true
+  await trustedStub.emit({ action: 'add' })
+  await flushNextTimer()
+  assert.equal(contentKeyCalls, 3)
+  assert.equal(rangeCalls, 3)
+  assert.equal(trustedCalls, 2)
+
+  // Retry deadline re-runs only trusted signer state.
+  await flushNextTimer()
+  assert.equal(contentKeyCalls, 3)
+  assert.equal(rangeCalls, 3)
+  assert.equal(trustedCalls, 3)
+
+  // Periodic interval still triggers a full announce.
+  assert.ok(intervals.length > 0)
+  intervals.at(-1).fn()
+  await flushNextTimer()
+  assert.equal(contentKeyCalls, 4)
+  assert.equal(rangeCalls, 4)
+  assert.equal(trustedCalls, 4)
+
+  controller.close()
+})
+
 test('sync waits for connectivity before retrying announcements', async () => {
   let now = 1_000_000
   let onlineHandler = null
